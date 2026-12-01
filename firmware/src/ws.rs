@@ -65,22 +65,29 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Longest message the display sends.
-pub const MAX_SEND: usize = 125;
+/// Longest message the knob sends: a piece of sound.
+pub const MAX_SEND: usize = 1024;
 
-/// Packs a message from the display into `out` and returns the frame's length.
+/// Packs a message from the knob into `out` and returns the frame's length.
 /// Messages from a client must be scrambled with a random `mask`.
 pub fn pack(kind: Kind, payload: &[u8], mask: [u8; 4], out: &mut [u8]) -> Option<usize> {
-    if payload.len() > MAX_SEND || out.len() < 6 + payload.len() {
+    // Short messages say their length in one byte, longer ones in two more.
+    let head = if payload.len() < 126 { 6 } else { 8 };
+    if payload.len() > MAX_SEND || out.len() < head + payload.len() {
         return None;
     }
     out[0] = 0x80 | kind.code(); // a complete message of this kind
-    out[1] = 0x80 | payload.len() as u8; // scrambled, this long
-    out[2..6].copy_from_slice(&mask);
-    for (i, &byte) in payload.iter().enumerate() {
-        out[6 + i] = byte ^ mask[i % 4];
+    if payload.len() < 126 {
+        out[1] = 0x80 | payload.len() as u8; // scrambled, this long
+    } else {
+        out[1] = 0x80 | 126;
+        out[2..4].copy_from_slice(&(payload.len() as u16).to_be_bytes());
     }
-    Some(6 + payload.len())
+    out[head - 4..head].copy_from_slice(&mask);
+    for (i, &byte) in payload.iter().enumerate() {
+        out[head + i] = byte ^ mask[i % 4];
+    }
+    Some(head + payload.len())
 }
 
 /// One frame found at the start of the received bytes.
@@ -181,7 +188,12 @@ mod tests {
         assert_eq!(&out[..6], &[0x81, 0x85, 1, 2, 3, 4]);
         let unscrambled: [u8; 5] = core::array::from_fn(|i| out[6 + i] ^ [1, 2, 3, 4][i % 4]);
         assert_eq!(&unscrambled, b"hello");
-        assert_eq!(pack(Kind::Text, &[0; 126], [0; 4], &mut [0; 200]), None);
+        // longer messages carry their length in two more bytes
+        let mut long = [0u8; 400];
+        let n = pack(Kind::Binary, &[7; 300], [0; 4], &mut long).unwrap();
+        assert_eq!((n, long[1], long[2], long[3], long[8]), (308, 0x80 | 126, 1, 44, 7));
+        assert_eq!(pack(Kind::Text, &[0; MAX_SEND + 1], [0; 4], &mut [0; 2000]), None);
+        assert_eq!(pack(Kind::Text, &[0; 126], [0; 4], &mut [0; 130]), None);
     }
 
     #[test]

@@ -213,3 +213,95 @@ func TestPhotosAreShrunkForTheModel(t *testing.T) {
 		t.Errorf("the model got %d bytes of %d, %v", got, big.Len(), err)
 	}
 }
+
+type fakeListener func(wav []byte) (string, []string, error)
+
+func (f fakeListener) Hear(_ context.Context, wav []byte) (string, []string, error) { return f(wav) }
+
+func TestAskingByVoice(t *testing.T) {
+	store := newMemStore()
+	s := newStation(t, store, nil)
+	ctx := context.Background()
+	for _, item := range []Item{
+		{Box: 12, ShortName: "Heat Shrink Tubes", Detail: "assorted", Tags: []string{"schrumpfschlauch", "isolierung"}},
+		{Box: 3, ShortName: "Relay Module", Detail: "2x · 5 V", Tags: []string{"relais"}},
+	} {
+		item.ID, _ = store.ReserveItemID(ctx)
+		if _, err := store.AddItem(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []byte
+	s.server.listener = fakeListener(func(wav []byte) (string, []string, error) {
+		got = wav
+		return "wo sind meine Schrumpfschläuche", []string{"schrumpfschlauch", "heat shrink"}, nil
+	})
+	knob := s.knob()
+	second := make([]byte, speechRate*2) // one second of a quiet, offset tone
+	for i := 0; i < len(second); i += 2 {
+		second[i], second[i+1] = byte(1400+(i/2%100)*4), byte((1400+(i/2%100)*4)>>8)
+	}
+	ask := func(recording []byte) map[string]any {
+		knob.say(`{"type":"listen"}`)
+		for at := 0; at < len(recording); at += 1000 {
+			if err := knob.frame(opBinary, recording[at:min(at+1000, len(recording))]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		knob.say(`{"type":"search"}`)
+		return knob.nextOf("found")
+	}
+	found := ask(second)
+	items, _ := found["items"].([]any)
+	if found["heard"] != "wo sind meine Schrumpfschläuche" || len(items) != 1 {
+		t.Fatalf("found %v", found)
+	}
+	if first := items[0].(map[string]any); first["short_name"] != "Heat Shrink Tubes" || first["box"] != float64(12) {
+		t.Errorf("first item %v", first)
+	}
+	// What the model got is a WAV file of the same length, louder and without the offset.
+	if len(got) != 44+len(second) || string(got[:4]) != "RIFF" || string(got[8:12]) != "WAVE" {
+		t.Fatalf("the model got %d bytes starting %q", len(got), got[:12])
+	}
+	var loudest, sum int
+	for i := 44; i < len(got); i += 2 {
+		v := int(int16(uint16(got[i]) | uint16(got[i+1])<<8))
+		sum += v
+		loudest = max(loudest, max(v, -v))
+	}
+	if mean := sum / (len(second) / 2); loudest < 3000 || mean < -300 || mean > 300 {
+		t.Errorf("loudest %d, mean %d", loudest, mean)
+	}
+
+	if short := ask(second[:1000]); short["error"] != "too short" {
+		t.Errorf("a slip of the finger: %v", short)
+	}
+	s.server.listener = fakeListener(func([]byte) (string, []string, error) { return "wo ist der Hammer", []string{"hammer"}, nil })
+	if none := ask(second); none["error"] != "nothing found" || none["heard"] != "wo ist der Hammer" {
+		t.Errorf("something that is not there: %v", none)
+	}
+	s.server.listener = fakeListener(func([]byte) (string, []string, error) { return "", nil, errFake })
+	if failed := ask(second); failed["error"] != "not understood" {
+		t.Errorf("a model that fails: %v", failed)
+	}
+	s.server.listener = nil
+	if without := ask(second); without["error"] != "no speech model" {
+		t.Errorf("without a model: %v", without)
+	}
+}
+
+func TestOpenRouterListener(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(data), `"input_audio"`) || !strings.Contains(string(data), `"format":"wav"`) || !strings.Contains(string(data), `"model":"google/gemini-4-hydrogen"`) {
+			t.Errorf("the request is %.300s", data)
+		}
+		completion(w, "stop", `{"heard":"where are my relays","queries":["relay","relais"," ","a","b","c"]}`)
+	}))
+	defer api.Close()
+	listener := newOpenRouterListener("sk-or-test", "", api.URL)
+	heard, queries, err := listener.Hear(context.Background(), speechWAV(make([]byte, 32000)))
+	if err != nil || heard != "where are my relays" || len(queries) != 4 || queries[0] != "relay" {
+		t.Errorf("heard %q, queries %q, %v", heard, queries, err)
+	}
+}

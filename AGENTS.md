@@ -86,6 +86,21 @@ for the first guess or n for alternative n. `discard` deletes item and photo.
 An item nobody accepted or discarded within 60 seconds is kept with the first
 guess.
 
+A question by voice: the knob sends `{"type":"listen"}`, then what its
+microphone hears as binary messages (16 000 samples a second, 16 bits, low
+byte first, one channel; at most 1024 bytes a message and ten seconds in all),
+then `{"type":"search"}`. The server has a model that takes sound
+(`STASH_SPEECH_MODEL`, over OpenRouter) say what was asked and what to search
+for, searches, and answers that knob alone:
+
+```json
+{"type":"found","heard":"wo sind meine Schrumpfschläuche",
+ "items":[{"id":41,"short_name":"Heat Shrink Tubes","detail":"assorted","box":12,"box_name":""}]}
+{"type":"found","heard":"wo ist der Hammer","items":[],"error":"nothing found"}
+```
+At most 5 items, best first. `error` is one of `nothing found`,
+`not understood`, `too short` (under a third of a second), `no speech model`.
+
 Knob and camera may send `{"type":"ping"}` (the knob does every 25 seconds);
 the server answers `{"type":"pong"}`. Message types a side does not know are
 ignored.

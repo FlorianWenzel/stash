@@ -23,6 +23,17 @@ pub struct Shelf {
     pub rows: usize,
 }
 
+/// One item found for a question.
+#[derive(Deserialize, Debug, Clone)]
+pub struct FoundItem {
+    #[serde(default)]
+    pub short_name: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default, rename = "box")]
+    pub number: u32,
+}
+
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct Guess {
     #[serde(default)]
@@ -62,6 +73,15 @@ pub enum Incoming {
         online: bool,
     },
     Capture(Capture),
+    /// The answer to a question asked by voice.
+    Found {
+        #[serde(default)]
+        heard: String,
+        #[serde(default)]
+        items: Vec<FoundItem>,
+        #[serde(default)]
+        error: String,
+    },
     Pong,
     #[serde(other)]
     Unknown,
@@ -85,4 +105,14 @@ pub fn accept(id: &str, choice: usize) -> String {
 
 pub fn discard(id: &str) -> String {
     format!(r#"{{"type":"discard","id":"{id}"}}"#)
+}
+
+/// "What follows is a question, spoken."
+pub fn listen() -> String {
+    String::from(r#"{"type":"listen"}"#)
+}
+
+/// "That was the question; what do you find?"
+pub fn search() -> String {
+    String::from(r#"{"type":"search"}"#)
 }

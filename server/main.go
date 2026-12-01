@@ -16,6 +16,7 @@
 //	STASH_MODEL        which model (default claude-opus-5-5, over OpenRouter anthropic/claude-opus-5.5)
 //	OPENROUTER_BASE_URL another address for OpenRouter, for tests
 //	STASH_SHELF        the shelf the boxes stand on, as columns x rows ("5x5"); knobs then show it
+//	STASH_SPEECH_MODEL which model, over OpenRouter, listens to questions asked at the knob (default google/gemini-4-hydrogen)
 //	STASH_MODEL_PIXELS the longer side of the copy of a photo the model is shown (default 1024)
 //	ANTHROPIC_BASE_URL another address for the Claude API, for tests
 //	STASH_PUBLIC_URL   how the outside world reaches this server, for the photo links
@@ -82,7 +83,8 @@ type server struct {
 	photos    *Photos
 	token     string
 	deviceKey string
-	publicURL string // "" to take it from each request
+	publicURL string   // "" to take it from each request
+	listener  Listener // nil if questions cannot be asked by voice
 	logf      func(format string, args ...any)
 }
 
@@ -551,10 +553,19 @@ func (s *server) device(w http.ResponseWriter, r *http.Request, camera bool) {
 	defer s.logf("a %s disconnected", kind)
 
 	pong := encode(map[string]string{"type": "pong"})
+	var speech []byte
+	listening := false
 	for {
 		op, payload, err := conn.Read(devicePatience)
 		if err != nil {
 			return
+		}
+		// A knob's recording of a question, between "listen" and "search".
+		if op == opBinary && !camera {
+			if listening && len(speech)+len(payload) <= maxSpeechBytes {
+				speech = append(speech, payload...)
+			}
+			continue
 		}
 		if op != opText {
 			continue
@@ -583,6 +594,16 @@ func (s *server) device(w http.ResponseWriter, r *http.Request, camera bool) {
 				continue
 			}
 			s.hub.Start(context.Background(), box)
+		case message.Type == "listen":
+			speech, listening = speech[:0], true
+		case message.Type == "search":
+			recording := append([]byte(nil), speech...)
+			speech, listening = speech[:0], false
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				c.send(encode(s.answerSpeech(ctx, recording)))
+			}()
 		case message.Type == "accept":
 			_ = s.hub.Accept(message.ID, message.Choice)
 		case message.Type == "discard":
@@ -641,6 +662,12 @@ func main() {
 		recognizer = shrinking{inner: recognizer, side: side}
 		log.Printf("the model is shown photos of at most %d pixels a side", side)
 	}
+	var listener Listener
+	if key := os.Getenv("OPENROUTER_API_KEY"); key != "" {
+		heard := newOpenRouterListener(key, os.Getenv("STASH_SPEECH_MODEL"), os.Getenv("OPENROUTER_BASE_URL"))
+		listener = heard
+		log.Printf("questions asked at the knob are heard by %s over OpenRouter", heard.api.model)
+	}
 	hub := NewHub(store, recognizer, photos, log.Printf)
 	if shelf := os.Getenv("STASH_SHELF"); shelf != "" {
 		columns, rows, ok := parseShelf(shelf)
@@ -653,7 +680,7 @@ func main() {
 	httpServer := &http.Server{
 		Addr: ":" + port,
 		Handler: &server{
-			store: store, hub: hub, photos: photos,
+			store: store, hub: hub, photos: photos, listener: listener,
 			token: token, deviceKey: deviceKey,
 			publicURL: strings.TrimRight(os.Getenv("STASH_PUBLIC_URL"), "/"),
 			logf:      log.Printf,

@@ -34,6 +34,11 @@ fn main() {
         ("10-result-long", Screen::Result { number: 3, short: "Schrumpfschlauch Set", detail: "ca. 120 Stück, bunt", choice: 1, choices: 2, left: 0.2, hold: 0.0 }),
         ("11-result-hold", Screen::Result { number: 12, short: "USB-C Breakout", detail: "", choice: 0, choices: 1, left: 0.5, hold: 0.6 }),
         ("12-stored", Screen::Stored { number: 12, short: "USB-C Breakout" }),
+        ("12b-listening", Screen::Listening { spin: 0.2 }),
+        ("12c-searching", Screen::Searching { spin: 0.6 }),
+        ("12d-found", Screen::Found { short: "Schrumpfschlauch Set", detail: "ca. 120 Stück, bunt", number: 12, index: 0, total: 3, columns: 5, rows: 5, counts: &shelf }),
+        ("12e-found-noshelf", Screen::Found { short: "Relay Module", detail: "2x · 5 V", number: 3, index: 0, total: 1, columns: 0, rows: 0, counts: &[] }),
+        ("12f-notfound", Screen::NotFound { heard: "wo ist der Hammer", why: "nothing found" }),
         ("13-discarded", Screen::Discarded),
         ("14-failed", Screen::Failed { error: "no camera" }),
     ];

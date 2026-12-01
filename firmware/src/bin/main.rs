@@ -27,15 +27,16 @@ use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{Event, Input, InputConfig, Io, Level, Output, OutputConfig, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+use esp_hal::i2s::master::{I2s, PdmConfig, PdmRxConfig, PdmSlotMode};
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
-use esp_hal::{dma_rx_buffer, dma_tx_buffer};
+use esp_hal::{dma_rx_buffer, dma_rx_stream_buffer, dma_tx_buffer};
 use knob::board::{Feel, Hands, Lcd};
 use knob::net;
 use knob::paint::{H, W};
-use knob::proto::{self, BoxInfo, Capture, Incoming, Shelf};
+use knob::proto::{self, BoxInfo, Capture, FoundItem, Incoming, Shelf};
 use knob::ui::{self, Screen};
 use log::info;
 use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
@@ -49,7 +50,13 @@ const KNOB_DIRECTION: i32 = 1;
 
 const FRAME: Duration = Duration::from_millis(40);
 /// A touch shorter than this is a tap.
-const TAP: Duration = Duration::from_millis(400);
+const TAP: Duration = Duration::from_millis(300);
+/// On the shelf, a finger resting this long starts a question by voice.
+const LISTEN_AFTER: Duration = Duration::from_millis(350);
+/// A question is cut off after this long.
+const LISTEN_LIMIT: Duration = Duration::from_secs(9);
+/// Sound goes to the server in pieces of this many bytes.
+const SOUND_PIECE: usize = 1000;
 /// Holding a finger down this long starts the "throw away" ring...
 const HOLD_STARTS: Duration = Duration::from_millis(250);
 /// ...and this long throws the item away.
@@ -66,6 +73,13 @@ enum Mode {
     Stored { number: u32, short: String, since: Instant },
     Discarded { since: Instant },
     Failed { error: String, since: Instant },
+    /// A question is being spoken.
+    Listening { since: Instant },
+    /// The question is with the server.
+    Searching { since: Instant },
+    /// What was found; the knob turns through it.
+    Found { items: Vec<FoundItem>, index: usize, since: Instant },
+    NotFound { heard: String, why: String, since: Instant },
 }
 
 /// The name and detail of guess `choice` (0 is the first one).
@@ -175,6 +189,37 @@ fn knob_settle() {
     });
 }
 
+type Mic = esp_hal::i2s::master::I2sRxDmaTransfer<'static, esp_hal::Blocking, esp_hal::dma::DmaRxStreamBuf>;
+
+/// Starts the microphone: 16 000 samples a second of 16 bits, which the chip
+/// makes of the microphone's bit stream by itself. Both of the two channels
+/// carry the same sound. (A function of its own: built into `main`, the
+/// compiler trips over it.)
+#[inline(never)]
+fn mic_start(
+    i2s: esp_hal::peripherals::I2S0<'static>,
+    dma: esp_hal::peripherals::DMA_CH1<'static>,
+    clock: esp_hal::peripherals::GPIO45<'static>,
+    data: esp_hal::peripherals::GPIO46<'static>,
+) -> Option<Mic> {
+    let config = PdmConfig::rx_only(PdmRxConfig::new_pcm_default(Rate::from_hz(16_000), PdmSlotMode::Stereo));
+    let i2s = match I2s::new_pdm(i2s, dma, config) {
+        Ok(i2s) => i2s,
+        Err(error) => {
+            log::warn!("the microphone could not be set up: {error:?}");
+            return None;
+        }
+    };
+    let receiver = i2s.i2s_rx.with_clk(clock).with_din(data).build();
+    match receiver.read(dma_rx_stream_buffer!(4 * 4092, 1024)) {
+        Ok(running) => Some(running),
+        Err((error, _, _)) => {
+            log::warn!("the microphone did not start: {error:?}");
+            None
+        }
+    }
+}
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
@@ -216,6 +261,10 @@ async fn main(spawner: Spawner) -> ! {
         .with_sda(p.GPIO11)
         .with_scl(p.GPIO12);
     let mut hands = Hands::new(i2c);
+
+    // Microphone, for questions asked by voice
+    let mut mic = mic_start(p.I2S0, p.DMA_CH1, p.GPIO45, p.GPIO46);
+    let mut sound: Vec<u8> = Vec::new();
 
     // The knob: see `on_knob` below.
     let pull_up = InputConfig::default().with_pull(Pull::Up);
@@ -293,6 +342,32 @@ async fn main(spawner: Spawner) -> ! {
         }
         let held = pressed.map_or(Duration::from_ticks(0), |since| now - since);
 
+        // The microphone never stops; what it hears is thrown away unless a
+        // question is being asked, and then sent on, one channel of the two.
+        if let Some(mic) = mic.as_mut() {
+            let listening = matches!(mode, Mode::Listening { .. });
+            let mut heard = [0u8; 2048];
+            loop {
+                let ready = mic.available_bytes().min(heard.len()) & !3;
+                if ready == 0 {
+                    break;
+                }
+                let got = mic.pop(&mut heard[..ready]);
+                if got == 0 {
+                    break;
+                }
+                if listening {
+                    for both in heard[..got & !3].chunks_exact(4) {
+                        sound.extend_from_slice(&both[..2]);
+                    }
+                    while sound.len() >= SOUND_PIECE {
+                        let rest = sound.split_off(SOUND_PIECE);
+                        net::sound(core::mem::replace(&mut sound, rest));
+                    }
+                }
+            }
+        }
+
         // The server
         while let Ok(message) = net::FROM_SERVER.try_receive() {
             dirty = true;
@@ -352,6 +427,20 @@ async fn main(spawner: Spawner) -> ! {
                     }
                     _ => {}
                 },
+                Incoming::Found { heard, items, error } => {
+                    if matches!(mode, Mode::Searching { .. } | Mode::Listening { .. }) {
+                        if !items.is_empty() {
+                            hands.feel(Feel::Click);
+                            mode = Mode::Found { items, index: 0, since: now };
+                        } else if error == "too short" {
+                            mode = Mode::Select; // a finger that only rested a moment
+                        } else {
+                            hands.feel(Feel::Buzz);
+                            let why = if error.is_empty() { String::from("nothing found") } else { error };
+                            mode = Mode::NotFound { heard, why, since: now };
+                        }
+                    }
+                }
                 Incoming::Pong | Incoming::Unknown => {}
             }
         }
@@ -376,8 +465,13 @@ async fn main(spawner: Spawner) -> ! {
                         dirty = true;
                     }
                 }
-                if tapped && online {
-                    let _ = net::TO_SERVER.try_send(proto::capture(chosen));
+                if held >= LISTEN_AFTER && online && mic.is_some() {
+                    net::say(proto::listen());
+                    sound.clear();
+                    hands.feel(Feel::Click);
+                    next = Some(Mode::Listening { since: now });
+                } else if tapped && online {
+                    net::say(proto::capture(chosen));
                     hands.feel(Feel::Click);
                     next = Some(Mode::Busy { number: chosen.unwrap_or(0), thinking: false, since: now });
                 }
@@ -397,18 +491,61 @@ async fn main(spawner: Spawner) -> ! {
                     dirty = true;
                 }
                 if held >= HOLD_ENDS {
-                    let _ = net::TO_SERVER.try_send(proto::discard(&capture.id));
+                    net::say(proto::discard(&capture.id));
                     hands.feel(Feel::Buzz);
                     pressed = None;
                     next = Some(Mode::Discarded { since: now });
                 } else if tapped || (pressed.is_none() && now - *since > KEEP_AFTER) {
-                    let _ = net::TO_SERVER.try_send(proto::accept(&capture.id, *choice));
+                    net::say(proto::accept(&capture.id, *choice));
                     hands.feel(Feel::Click);
                     next = Some(Mode::Stored {
                         number: capture.number,
                         short: String::from(guess(capture, *choice).0),
                         since: now,
                     });
+                }
+            }
+            Mode::Listening { since } => {
+                if pressed.is_none() || now - *since > LISTEN_LIMIT {
+                    if !sound.is_empty() {
+                        net::sound(core::mem::take(&mut sound));
+                    }
+                    net::say(proto::search());
+                    pressed = None;
+                    next = Some(Mode::Searching { since: now });
+                }
+            }
+            Mode::Searching { since } => {
+                if now - *since > Duration::from_secs(30) {
+                    hands.feel(Feel::Buzz);
+                    next = Some(Mode::Failed { error: String::from("no answer"), since: now });
+                }
+            }
+            Mode::Found { items, index, since } => {
+                if turned != 0 && items.len() > 1 {
+                    *index = (*index as i32 + turned).rem_euclid(items.len() as i32) as usize;
+                    *since = now;
+                    hands.feel(Feel::Tick);
+                    dirty = true;
+                }
+                if tapped || now - *since > Duration::from_secs(40) {
+                    // back to the shelf, standing at the box that was found
+                    let number = items[*index].number;
+                    chosen = Some(number);
+                    place = match shelf {
+                        Some(shelf) => (number.max(1) as usize - 1).min(shelf.columns * shelf.rows - 1),
+                        None => boxes.iter().position(|b| b.id == number).unwrap_or(place),
+                    };
+                    chosen = match shelf {
+                        Some(_) => Some(place as u32 + 1),
+                        None => chosen,
+                    };
+                    next = Some(Mode::Select);
+                }
+            }
+            Mode::NotFound { since, .. } => {
+                if tapped || now - *since > Duration::from_secs(6) {
+                    next = Some(Mode::Select);
                 }
             }
             Mode::Stored { since, .. } => {
@@ -433,7 +570,8 @@ async fn main(spawner: Spawner) -> ! {
         }
 
         // Draw, if something changed or something on the screen moves
-        let moving = !online || matches!(mode, Mode::Busy { .. } | Mode::Result { .. });
+        let moving = !online
+            || matches!(mode, Mode::Busy { .. } | Mode::Result { .. } | Mode::Listening { .. } | Mode::Searching { .. });
         if (dirty || moving) && (now - drawn >= FRAME || !lit) {
             let spin = (now - started).as_millis() as f32 / 1400.0;
             let screen = if net::setup_mode() && !online {
@@ -477,6 +615,22 @@ async fn main(spawner: Spawner) -> ! {
                         }
                     }
                     Mode::Stored { number, short, .. } => Screen::Stored { number: *number, short },
+                    Mode::Listening { since } => Screen::Listening { spin: (now - *since).as_millis() as f32 / 1200.0 },
+                    Mode::Searching { .. } => Screen::Searching { spin },
+                    Mode::Found { items, index, .. } => {
+                        let item = &items[*index];
+                        Screen::Found {
+                            short: &item.short_name,
+                            detail: &item.detail,
+                            number: item.number,
+                            index: *index,
+                            total: items.len(),
+                            columns: shelf.map_or(0, |s| s.columns),
+                            rows: shelf.map_or(0, |s| s.rows),
+                            counts: &counts,
+                        }
+                    }
+                    Mode::NotFound { heard, why, .. } => Screen::NotFound { heard, why },
                     Mode::Discarded { .. } => Screen::Discarded,
                     Mode::Failed { error, .. } => Screen::Failed { error },
                 }

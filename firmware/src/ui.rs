@@ -36,8 +36,44 @@ pub enum Screen<'a> {
     /// itself; `hold` from 0 to 1 while a finger rests on the screen.
     Result { number: u32, short: &'a str, detail: &'a str, choice: usize, choices: usize, left: f32, hold: f32 },
     Stored { number: u32, short: &'a str },
+    /// A finger rests on the glass and a question is being spoken.
+    Listening { spin: f32 },
+    /// The question is with the server.
+    Searching { spin: f32 },
+    /// Something found for the question: item `index` of `total`, in box
+    /// `number`. With a shelf (`columns` not 0) the box is shown on it.
+    Found { short: &'a str, detail: &'a str, number: u32, index: usize, total: usize, columns: usize, rows: usize, counts: &'a [u32] },
+    /// Nothing found; `heard` is what was understood, if anything.
+    NotFound { heard: &'a str, why: &'a str },
     Discarded,
     Failed { error: &'a str },
+}
+
+/// A small picture of the shelf, centred on row `cy` and at most `size`
+/// pixels wide and high, with the box at `chosen` lit and those that hold
+/// something brighter than the empty ones.
+fn shelf_map(s: &mut Scene, columns: usize, rows: usize, counts: &[u32], chosen: usize, cy: i32, size: i32) {
+    let most = columns.max(rows).max(1) as i32;
+    let pitch = (size / most).min(46);
+    let gap = (pitch / 9).max(2);
+    let (wide, high) = (columns as i32 * pitch - gap, rows as i32 * pitch - gap);
+    let (left, top) = (180 - wide / 2, cy - high / 2);
+    for place in 0..columns * rows {
+        let (x, y) = (left + (place % columns) as i32 * pitch, top + (place / columns) as i32 * pitch);
+        let filled = counts.get(place).copied().unwrap_or(0) > 0;
+        let (tile, ink) = if place == chosen {
+            (ACCENT, WHITE)
+        } else if filled {
+            ((66, 70, 80), (190, 195, 205))
+        } else {
+            ((30, 32, 37), DIM)
+        };
+        s.tile(x, y, pitch - gap, pitch - gap, (pitch / 6).max(2), tile);
+        if pitch >= 34 {
+            let font = &SMALL;
+            s.text(font, &format!("{}", place + 1), x + (pitch - gap) / 2, y + (pitch - gap + font.cap as i32) / 2, ink);
+        }
+    }
 }
 
 /// The widest text that fits at a height `dy` below or above the centre.
@@ -131,28 +167,7 @@ pub fn scene(screen: &Screen<'_>) -> Scene {
             let places = (columns * rows).max(1);
             let half = (0.5 / places as f32).clamp(0.015, 0.25);
             s.arc(RIM_IN, RIM_OUT, chosen as f32 / places as f32, half, ACCENT);
-            // The shelf: as large as fits above the number.
-            let most = columns.max(rows).max(1) as i32;
-            let pitch = (190 / most).min(46);
-            let gap = (pitch / 9).max(2);
-            let (wide, high) = (columns as i32 * pitch - gap, rows as i32 * pitch - gap);
-            let (left, top) = (180 - wide / 2, 146 - high / 2);
-            for place in 0..columns * rows {
-                let (x, y) = (left + (place % columns) as i32 * pitch, top + (place / columns) as i32 * pitch);
-                let filled = counts.get(place).copied().unwrap_or(0) > 0;
-                let (tile, ink) = if place == chosen {
-                    (ACCENT, WHITE)
-                } else if filled {
-                    ((66, 70, 80), (190, 195, 205))
-                } else {
-                    ((30, 32, 37), DIM)
-                };
-                s.tile(x, y, pitch - gap, pitch - gap, (pitch / 6).max(2), tile);
-                if pitch >= 34 {
-                    let font = &SMALL;
-                    s.text(font, &format!("{}", place + 1), x + (pitch - gap) / 2, y + (pitch - gap + font.cap as i32) / 2, ink);
-                }
-            }
+            shelf_map(&mut s, columns, rows, counts, chosen, 146, 190);
             s.text(&MID, &format!("{}", chosen + 1), 180, 296, WHITE);
             if !camera {
                 s.text(&SMALL, "no camera", 180, 323, BAD);
@@ -204,6 +219,47 @@ pub fn scene(screen: &Screen<'_>) -> Scene {
             s.text(&LARGE, "Stored", 180, 166, GOOD);
             fitted(&mut s, &[&TEXT, &SMALL], short, 206, WHITE);
             s.text(&TEXT, &format!("Box {number}"), 180, 262, GREY);
+        }
+        Screen::Listening { spin } => {
+            // the ring breathes while the knob listens
+            let (breath, _) = crate::paint::sin_cos(spin);
+            s.ring(RIM_IN - 3.0 - 3.0 * breath, RIM_OUT, ACCENT);
+            s.text(&LARGE, "Listening", 180, 180, WHITE);
+            s.text(&SMALL, "let go to search", 180, 220, GREY);
+        }
+        Screen::Searching { spin } => {
+            s.ring(RIM_IN, RIM_OUT, TRACK);
+            s.arc(RIM_IN, RIM_OUT, spin, 0.1, ACCENT);
+            s.text(&LARGE, "Searching", 180, 192, WHITE);
+        }
+        Screen::Found { short, detail, number, index, total, columns, rows, counts } => {
+            s.ring(RIM_IN, RIM_OUT, TRACK);
+            fitted(&mut s, &[&LARGE, &TEXT, &SMALL], short, 88, WHITE);
+            if !detail.is_empty() {
+                fitted(&mut s, &[&SMALL], detail, 114, GREY);
+            }
+            if columns > 0 && rows > 0 {
+                shelf_map(&mut s, columns, rows, counts, (number as usize).saturating_sub(1), 196, 140);
+                s.text(&LARGE, &format!("Box {number}"), 180, 300, ACCENT);
+            } else {
+                s.text(&SMALL, "BOX", 180, 170, DIM);
+                s.text(&MID, &format!("{number}"), 180, 240, ACCENT);
+            }
+            if total > 1 {
+                let gap = 16.0;
+                let first = 180.0 - gap * (total as f32 - 1.0) / 2.0;
+                for i in 0..total {
+                    s.disc(first + gap * i as f32, 321.0, 3.5, if i == index { WHITE } else { DIM });
+                }
+            }
+        }
+        Screen::NotFound { heard, why } => {
+            s.ring(RIM_IN, RIM_OUT, TRACK);
+            fitted(&mut s, &[&LARGE, &TEXT], why, 170, GREY);
+            if !heard.is_empty() {
+                fitted(&mut s, &[&TEXT, &SMALL], heard, 212, DIM);
+            }
+            s.text(&SMALL, "tap to go back", 180, 252, DIM);
         }
         Screen::Discarded => {
             s.ring(RIM_IN, RIM_OUT, TRACK);

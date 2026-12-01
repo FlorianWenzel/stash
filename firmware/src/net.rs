@@ -83,7 +83,24 @@ const MAX_MESSAGE: usize = 12_000;
 pub static FROM_SERVER: Channel<CriticalSectionRawMutex, Incoming, 4> = Channel::new();
 
 /// What the knob wants to tell the server: one short line of JSON each.
-pub static TO_SERVER: Channel<CriticalSectionRawMutex, String, 4> = Channel::new();
+pub static TO_SERVER: Channel<CriticalSectionRawMutex, Out, 16> = Channel::new();
+
+/// What goes to the server: a line of JSON, or a piece of what the
+/// microphone hears while a question is asked.
+pub enum Out {
+    Line(String),
+    Sound(Vec<u8>),
+}
+
+/// Says something to the server; lost if the server is not there.
+pub fn say(line: String) {
+    let _ = TO_SERVER.try_send(Out::Line(line));
+}
+
+/// Sends a piece of sound; dropped if earlier pieces are still waiting.
+pub fn sound(samples: Vec<u8>) {
+    let _ = TO_SERVER.try_send(Out::Sound(samples));
+}
 
 static SETUP_MODE: AtomicBool = AtomicBool::new(false);
 static SERVER_REACHED: AtomicBool = AtomicBool::new(false);
@@ -674,7 +691,7 @@ async fn talk_to_server<S: Read + Write>(stream: &mut S, host: &str) -> Result<(
                     None => warn!("did not understand the server"),
                 },
                 ws::Kind::Ping => {
-                    let mut echo = [0u8; ws::MAX_SEND];
+                    let mut echo = [0u8; 125];
                     let len = payload.len().min(echo.len());
                     echo[..len].copy_from_slice(&payload[..len]);
                     send(stream, &rng, ws::Kind::Pong, &echo[..len]).await?;
@@ -710,7 +727,8 @@ async fn talk_to_server<S: Read + Write>(stream: &mut S, host: &str) -> Result<(
                 send(stream, &rng, ws::Kind::Text, br#"{"type":"ping"}"#).await?;
                 next_heartbeat = Instant::now() + HEARTBEAT;
             }
-            Either3::Third(line) => send(stream, &rng, ws::Kind::Text, line.as_bytes()).await?,
+            Either3::Third(Out::Line(line)) => send(stream, &rng, ws::Kind::Text, line.as_bytes()).await?,
+            Either3::Third(Out::Sound(samples)) => send(stream, &rng, ws::Kind::Binary, &samples).await?,
         }
     }
 }
@@ -721,7 +739,7 @@ async fn send<S: Write>(
     kind: ws::Kind,
     payload: &[u8],
 ) -> Result<(), &'static str> {
-    let mut frame = [0u8; ws::MAX_SEND + 6];
+    let mut frame = [0u8; ws::MAX_SEND + 8];
     let len = ws::pack(kind, payload, rng.random().to_be_bytes(), &mut frame)
         .ok_or("message too long to send")?;
     stream
