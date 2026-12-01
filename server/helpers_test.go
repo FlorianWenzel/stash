@@ -290,11 +290,27 @@ func newStation(t *testing.T, store Store, recognizer Recognizer) *station {
 	if recognizer == nil {
 		recognizer = fakeRecognizer(func(context.Context, []byte, int) (Recognition, error) { return breakout, nil })
 	}
-	hub := NewHub(store, recognizer, photos, t.Logf)
+	// A knob's or camera's connection may still be closing when the test is
+	// over, and a test must not be written to after it has ended.
+	var logging sync.Mutex
+	over := false
+	logf := func(format string, args ...any) {
+		logging.Lock()
+		defer logging.Unlock()
+		if !over {
+			t.Logf(format, args...)
+		}
+	}
+	t.Cleanup(func() {
+		logging.Lock()
+		over = true
+		logging.Unlock()
+	})
+	hub := NewHub(store, recognizer, photos, logf)
 	// Long enough that a slow machine does not trip them by accident;
 	// the tests about time passing set their own.
 	hub.photoTimeout, hub.acceptTimeout, hub.recognizeTimeout = 20*time.Second, 20*time.Second, 5*time.Second
-	s := &server{store: store, hub: hub, photos: photos, token: testToken, deviceKey: testKey, logf: t.Logf}
+	s := &server{store: store, hub: hub, photos: photos, token: testToken, deviceKey: testKey, logf: logf}
 	web := httptest.NewServer(s)
 	t.Cleanup(web.Close)
 	return &station{t: t, server: s, hub: hub, store: store, http: web, dir: dir}
