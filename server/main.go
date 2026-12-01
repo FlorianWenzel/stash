@@ -11,8 +11,10 @@
 //	STASH_DEVICE_KEY   what knob and camera must present; built into their firmware
 //	DATABASE_URL       the Postgres that holds boxes and items
 //	STASH_DATA_DIR     where the photos go (default ./data)
-//	ANTHROPIC_API_KEY  lets Claude name the items; without it they are just numbered
-//	STASH_MODEL        which Claude (default claude-opus-5-5)
+//	OPENROUTER_API_KEY lets a model reached over OpenRouter name the items
+//	ANTHROPIC_API_KEY  lets Claude name the items directly; without either they are just numbered
+//	STASH_MODEL        which model (default claude-opus-5-5, over OpenRouter anthropic/claude-opus-5.5)
+//	OPENROUTER_BASE_URL another address for OpenRouter, for tests
 //	ANTHROPIC_BASE_URL another address for the Claude API, for tests
 //	STASH_PUBLIC_URL   how the outside world reaches this server, for the photo links
 //	                   given to agents (default: as the request came in)
@@ -384,6 +386,16 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeError(w, http.StatusMethodNotAllowed, "a box can be fetched or renamed")
 		}
+	case strings.HasPrefix(path, "/api/items/") && strings.HasSuffix(path, "/recognize"):
+		id, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(path, "/api/items/"), "/recognize"))
+		switch {
+		case err != nil:
+			writeError(w, http.StatusNotFound, "not found")
+		case r.Method != http.MethodPost:
+			writeError(w, http.StatusMethodNotAllowed, "POST to have an item looked at again")
+		default:
+			s.recognizeAgain(w, r, id)
+		}
 	case strings.HasPrefix(path, "/api/items/"):
 		id, ok := number("/api/items/")
 		switch {
@@ -608,12 +620,16 @@ func main() {
 		log.Fatalf("database: %v", err)
 	}
 	var recognizer Recognizer = stubRecognizer{}
-	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
+	if key := os.Getenv("OPENROUTER_API_KEY"); key != "" {
+		router := newOpenRouterRecognizer(key, os.Getenv("STASH_MODEL"), os.Getenv("OPENROUTER_BASE_URL"))
+		recognizer = router
+		log.Printf("items are named by %s over OpenRouter", router.model)
+	} else if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 		claude := newClaudeRecognizer(key, os.Getenv("STASH_MODEL"), os.Getenv("ANTHROPIC_BASE_URL"))
 		recognizer = claude
 		log.Printf("items are named by %s", claude.model)
 	} else {
-		log.Printf("no ANTHROPIC_API_KEY: items are only numbered")
+		log.Printf("no OPENROUTER_API_KEY or ANTHROPIC_API_KEY: items are only numbered")
 	}
 	httpServer := &http.Server{
 		Addr: ":" + port,
@@ -631,4 +647,42 @@ func main() {
 	}
 	log.Printf("stash listening on %s", port)
 	log.Fatal(httpServer.ListenAndServe())
+}
+
+// recognizeAgain has the vision model look at an item's photo once more and
+// replaces name, detail, description and tags with what it says now. For
+// items stored before there was a model, or named wrongly.
+func (s *server) recognizeAgain(w http.ResponseWriter, r *http.Request, id int) {
+	ctx := r.Context()
+	item, err := s.store.Item(ctx, id)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	file, err := s.photos.Open(item.File)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "the item has no photo")
+		return
+	}
+	jpeg, err := io.ReadAll(file)
+	file.Close()
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	seen, err := s.hub.recognizer.Recognize(ctx, jpeg, id)
+	if err != nil {
+		s.logf("looking at item %d again: %v", id, err)
+		writeError(w, http.StatusBadGateway, "not recognised")
+		return
+	}
+	item, err = s.store.UpdateItem(ctx, id, ItemPatch{
+		ShortName: &seen.ShortName, Detail: &seen.Detail, Description: &seen.Description, Tags: &seen.Tags,
+	})
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	s.hub.BoxesChanged()
+	writeJSON(w, http.StatusOK, item)
 }

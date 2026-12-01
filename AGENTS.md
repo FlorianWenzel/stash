@@ -99,6 +99,7 @@ If no photo arrives within 15 seconds the capture fails with `no photo`.
 | `PATCH /api/boxes/12` | `{"name":"..."}` |
 | `PATCH /api/items/41` | any of `short_name`, `detail`, `description`, `tags`, `box` |
 | `DELETE /api/items/41` | item and photo |
+| `POST /api/items/41/recognize` | has the vision model look at the photo again and replaces name, detail, description and tags |
 | `POST /api/captures` | `{"box":12}` or `{"box":"new"}`: start a capture without the knob |
 | `GET /photos/<name>.jpg` | a photo; the name is random and is the only key |
 | `POST /mcp` | MCP, streamable HTTP: `find_item`, `list_boxes`, `list_box`, `move_item`, `remove_item`, `correct_item`, `rename_box` |
@@ -111,7 +112,10 @@ An item: `id`, `box`, `short_name`, `detail`, `description`, `tags`, `photo`
 
 ## Recognition
 
-With `ANTHROPIC_API_KEY` set, photos go to Claude, which returns `short_name`,
-`detail`, `description`, `tags` (English and German, with synonyms, since they
-are what search matches) and up to two alternatives. Without the key a
-stand-in names every item `Item <n>` so that everything else can be tried.
+With `OPENROUTER_API_KEY` set, photos go to a model over OpenRouter (by default
+`anthropic/claude-opus-5.5`; `STASH_MODEL` chooses another, which must take
+pictures and return JSON by a schema). With `ANTHROPIC_API_KEY` instead they go
+to Claude directly. Either way the model returns `short_name`, `detail`,
+`description`, `tags` (English and German, with synonyms, since they are what
+search matches) and up to two alternatives. Without a key a stand-in names
+every item `Item <n>` so that everything else can be tried.
