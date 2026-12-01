@@ -66,8 +66,6 @@ type client struct {
 	conn   *wsConn
 	out    chan []byte
 	camera bool
-	// A knob that wants to be shown what the camera sees.
-	preview bool
 }
 
 // send queues a message. A device that has fallen this far behind is cut
@@ -94,13 +92,7 @@ func (c *client) write(pingEvery time.Duration) {
 				return
 			}
 			if !broken {
-				// Everything said in words is JSON; the pieces of a
-				// preview picture start with a byte that JSON never does.
-				op := byte(opText)
-				if len(message) > 0 && message[0] != '{' {
-					op = opBinary
-				}
-				err = c.conn.Write(op, message)
+				err = c.conn.Write(opText, message)
 			}
 		case <-ticker.C:
 			if !broken {
@@ -156,8 +148,9 @@ type Hub struct {
 	// they were read from the store. Taken before mu, never after.
 	boxesMu sync.Mutex
 
-	// When a preview picture was last passed on (under mu).
-	lastPreview time.Time
+	// The shelf the boxes stand on: this many across and down, numbered
+	// from the top left, row by row. Zero if no shelf has been described.
+	shelfColumns, shelfRows int
 
 	mu       sync.Mutex
 	knobs    map[*client]struct{}
@@ -260,7 +253,11 @@ func (h *Hub) boxesMessage() []byte {
 		h.logf("reading the boxes: %v", err)
 		return nil
 	}
-	return encode(boxList("boxes", boxes, recent))
+	message := boxList("boxes", boxes, recent)
+	if h.shelfColumns > 0 && h.shelfRows > 0 {
+		message["shelf"] = map[string]int{"columns": h.shelfColumns, "rows": h.shelfRows}
+	}
+	return encode(message)
 }
 
 // boxList is the list of boxes as knobs and the API give it.

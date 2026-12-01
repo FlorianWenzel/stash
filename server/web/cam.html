@@ -191,7 +191,6 @@ function connect(path, onMessage, onState) {
   open();
   return {
     send: message => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); },
-    sendRaw: data => { if (socket.readyState === WebSocket.OPEN && socket.bufferedAmount < 100000) socket.send(data); },
   };
 }
 
@@ -199,18 +198,7 @@ let links = 0;
 const linked = up => { links += up ? 1 : -1; $("pill-server").classList.toggle("on", links === 2); };
 
 // As the camera: take a photo when told to.
-const camera = connect("/camera", message => { if (message.type === "capture" && message.id) sendPhoto(message.id); }, linked);
-
-// Once a second, a small picture of what the camera sees, for the knob's
-// display: the middle square, 140 pixels a side.
-const small = el("canvas", {width: 140, height: 140});
-setInterval(() => {
-  const w = video.videoWidth, h = video.videoHeight;
-  if (!w || !h || document.visibilityState !== "visible") return;
-  const side = Math.min(w, h);
-  small.getContext("2d").drawImage(video, (w - side) / 2, (h - side) / 2, side, side, 0, 0, 140, 140);
-  small.toBlob(blob => { if (blob) camera.sendRaw(blob); }, "image/jpeg", 0.7);
-}, 1000);
+connect("/camera", message => { if (message.type === "capture" && message.id) sendPhoto(message.id); }, linked);
 
 // As a knob: hear about boxes and how captures go, and decide about them.
 knob = connect("/device", message => {

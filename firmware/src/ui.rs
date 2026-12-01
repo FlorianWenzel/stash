@@ -5,7 +5,7 @@
 use alloc::format;
 use alloc::string::String;
 
-use crate::fonts::{Font, HUGE, LARGE, SMALL, TEXT};
+use crate::fonts::{Font, HUGE, LARGE, MID, SMALL, TEXT};
 use crate::paint::{Rgb, Scene, text_width};
 
 const WHITE: Rgb = (255, 255, 255);
@@ -15,12 +15,6 @@ const TRACK: Rgb = (38, 40, 46);
 const ACCENT: Rgb = (255, 96, 48);
 const GOOD: Rgb = (70, 220, 130);
 const BAD: Rgb = (255, 80, 80);
-
-/// The camera's picture: this many pixels a side, shown twice as large, as
-/// a disc of this radius.
-pub const PICTURE_SIDE: i32 = 140;
-pub const PICTURE_SCALE: i32 = 2;
-const PICTURE_RADIUS: i32 = 140;
 
 const RIM_IN: f32 = 167.0;
 const RIM_OUT: f32 = 175.0;
@@ -32,9 +26,10 @@ pub enum Screen<'a> {
     Connecting { spin: f32, what: &'a str },
     /// Choosing a box. `number` is `None` for "a new box".
     Select { number: Option<u32>, name: &'a str, count: u32, place: usize, places: usize, camera: bool },
-    /// Choosing a box while the camera shows what it sees: the picture in
-    /// the middle, the number below it.
-    Live { number: Option<u32>, place: usize, places: usize },
+    /// Choosing a box on the shelf: a small picture of the shelf with the
+    /// chosen box lit. `counts` has the number of items in each place, row
+    /// by row from the top left; `chosen` is an index into it.
+    Shelf { columns: usize, rows: usize, counts: &'a [u32], chosen: usize, camera: bool },
     /// Waiting for photo or recognition.
     Busy { number: u32, thinking: bool, spin: f32 },
     /// What was recognised. `left` runs from 1 to 0 until it is kept by
@@ -131,19 +126,43 @@ pub fn scene(screen: &Screen<'_>) -> Scene {
                 s.text(&SMALL, &items, 180, 304, DIM);
             }
         }
-        Screen::Live { number, place, places } => {
-            s.picture(PICTURE_RADIUS, PICTURE_SIDE, PICTURE_SCALE);
-            // a dark edge round the picture, which also smooths its outline
-            s.ring(PICTURE_RADIUS as f32 - 2.5, PICTURE_RADIUS as f32 + 1.5, (16, 17, 20));
+        Screen::Shelf { columns, rows, counts, chosen, camera } => {
             s.ring(RIM_IN, RIM_OUT, TRACK);
-            let places = places.max(1) as f32;
-            let half = (0.5 / places).clamp(0.015, 0.25);
-            s.arc(RIM_IN, RIM_OUT, place as f32 / places, half, ACCENT);
-            // the number on a dark plate at the bottom, over the picture's edge
-            s.disc(180.0, 298.0, 40.0, (0, 0, 0));
-            match number {
-                Some(n) => s.text(&LARGE, &format!("{n}"), 180, 311, WHITE),
-                None => s.text(&LARGE, "+", 180, 310, ACCENT),
+            let places = (columns * rows).max(1);
+            let half = (0.5 / places as f32).clamp(0.015, 0.25);
+            s.arc(RIM_IN, RIM_OUT, chosen as f32 / places as f32, half, ACCENT);
+            // The shelf: as large as fits above the number.
+            let most = columns.max(rows).max(1) as i32;
+            let pitch = (190 / most).min(46);
+            let gap = (pitch / 9).max(2);
+            let (wide, high) = (columns as i32 * pitch - gap, rows as i32 * pitch - gap);
+            let (left, top) = (180 - wide / 2, 146 - high / 2);
+            for place in 0..columns * rows {
+                let (x, y) = (left + (place % columns) as i32 * pitch, top + (place / columns) as i32 * pitch);
+                let filled = counts.get(place).copied().unwrap_or(0) > 0;
+                let (tile, ink) = if place == chosen {
+                    (ACCENT, WHITE)
+                } else if filled {
+                    ((66, 70, 80), (190, 195, 205))
+                } else {
+                    ((30, 32, 37), DIM)
+                };
+                s.tile(x, y, pitch - gap, pitch - gap, (pitch / 6).max(2), tile);
+                if pitch >= 34 {
+                    let font = &SMALL;
+                    s.text(font, &format!("{}", place + 1), x + (pitch - gap) / 2, y + (pitch - gap + font.cap as i32) / 2, ink);
+                }
+            }
+            s.text(&MID, &format!("{}", chosen + 1), 180, 296, WHITE);
+            if !camera {
+                s.text(&SMALL, "no camera", 180, 323, BAD);
+            } else {
+                let items = match counts.get(chosen).copied().unwrap_or(0) {
+                    0 => String::from("empty"),
+                    1 => String::from("1 item"),
+                    n => format!("{n} items"),
+                };
+                s.text(&SMALL, &items, 180, 323, DIM);
             }
         }
         Screen::Busy { number, thinking, spin } => {

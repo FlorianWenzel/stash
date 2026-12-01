@@ -15,6 +15,7 @@
 //	ANTHROPIC_API_KEY  lets Claude name the items directly; without either they are just numbered
 //	STASH_MODEL        which model (default claude-opus-5-5, over OpenRouter anthropic/claude-opus-5.5)
 //	OPENROUTER_BASE_URL another address for OpenRouter, for tests
+//	STASH_SHELF        the shelf the boxes stand on, as columns x rows ("5x5"); knobs then show it
 //	STASH_MODEL_PIXELS the longer side of the copy of a photo the model is shown (default 1024)
 //	ANTHROPIC_BASE_URL another address for the Claude API, for tests
 //	STASH_PUBLIC_URL   how the outside world reaches this server, for the photo links
@@ -544,9 +545,6 @@ func (s *server) device(w http.ResponseWriter, r *http.Request, camera bool) {
 		c = s.hub.AddCamera(conn)
 	} else {
 		c = s.hub.AddKnob(conn)
-		if r.URL.Query().Get("preview") == "1" {
-			s.hub.WantsPreview(c)
-		}
 	}
 	defer s.hub.Remove(c)
 	s.logf("a %s connected", kind)
@@ -557,10 +555,6 @@ func (s *server) device(w http.ResponseWriter, r *http.Request, camera bool) {
 		op, payload, err := conn.Read(devicePatience)
 		if err != nil {
 			return
-		}
-		if op == opBinary && camera {
-			s.hub.Preview(payload)
-			continue
 		}
 		if op != opText {
 			continue
@@ -647,10 +641,19 @@ func main() {
 		recognizer = shrinking{inner: recognizer, side: side}
 		log.Printf("the model is shown photos of at most %d pixels a side", side)
 	}
+	hub := NewHub(store, recognizer, photos, log.Printf)
+	if shelf := os.Getenv("STASH_SHELF"); shelf != "" {
+		columns, rows, ok := parseShelf(shelf)
+		if !ok {
+			log.Fatalf("STASH_SHELF must be columns x rows, like 5x5, with at most 12 each; it is %q", shelf)
+		}
+		hub.shelfColumns, hub.shelfRows = columns, rows
+		log.Printf("the shelf is %d boxes across and %d down", columns, rows)
+	}
 	httpServer := &http.Server{
 		Addr: ":" + port,
 		Handler: &server{
-			store: store, hub: NewHub(store, recognizer, photos, log.Printf), photos: photos,
+			store: store, hub: hub, photos: photos,
 			token: token, deviceKey: deviceKey,
 			publicURL: strings.TrimRight(os.Getenv("STASH_PUBLIC_URL"), "/"),
 			logf:      log.Printf,
@@ -701,4 +704,13 @@ func (s *server) recognizeAgain(w http.ResponseWriter, r *http.Request, id int) 
 	}
 	s.hub.BoxesChanged()
 	writeJSON(w, http.StatusOK, item)
+}
+
+// parseShelf reads "5x5": boxes across, boxes down.
+func parseShelf(text string) (columns, rows int, ok bool) {
+	across, down, found := strings.Cut(strings.ToLower(strings.TrimSpace(text)), "x")
+	columns, errColumns := strconv.Atoi(strings.TrimSpace(across))
+	rows, errRows := strconv.Atoi(strings.TrimSpace(down))
+	ok = found && errColumns == nil && errRows == nil && columns >= 1 && columns <= 12 && rows >= 1 && rows <= 12
+	return columns, rows, ok
 }

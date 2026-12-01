@@ -16,6 +16,13 @@ pub struct BoxInfo {
     pub count: u32,
 }
 
+/// A shelf of boxes, numbered from the top left, row by row.
+#[derive(Deserialize, Debug, Clone, Copy)]
+pub struct Shelf {
+    pub columns: usize,
+    pub rows: usize,
+}
+
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct Guess {
     #[serde(default)]
@@ -47,6 +54,9 @@ pub enum Incoming {
         boxes: Vec<BoxInfo>,
         #[serde(default)]
         recent: Vec<u32>,
+        /// The shelf the boxes stand on, if the server knows of one.
+        #[serde(default)]
+        shelf: Option<Shelf>,
     },
     Camera {
         online: bool,

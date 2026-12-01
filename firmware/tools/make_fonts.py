@@ -23,6 +23,7 @@ TEXT = "".join(chr(c) for c in range(32, 127)) + "ÄÖÜäöüßéèàç·×°�
 # name, file, pixel size, characters
 SETS = [
     ("HUGE", "Barlow-Light.ttf", 150, "0123456789+"),
+    ("MID", "Barlow-Regular.ttf", 64, "0123456789+"),
     ("LARGE", "Barlow-Medium.ttf", 36, TEXT),
     ("TEXT", "Barlow-Regular.ttf", 27, TEXT),
     ("SMALL", "Barlow-Regular.ttf", 21, TEXT),
