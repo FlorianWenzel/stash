@@ -201,3 +201,52 @@ func TestPreviewGoesToKnobsThatAskForIt(t *testing.T) {
 	}
 	s.hub.mu.Unlock()
 }
+
+func TestPhotosAreShrunkForTheModel(t *testing.T) {
+	picture := image.NewRGBA(image.Rect(0, 0, 1600, 1200))
+	for y := range 1200 {
+		for x := range 1600 {
+			if x < 800 {
+				picture.Set(x, y, color.RGBA{255, 0, 0, 255})
+			} else {
+				picture.Set(x, y, color.RGBA{0, 0, 255, 255})
+			}
+		}
+	}
+	var big bytes.Buffer
+	if err := jpeg.Encode(&big, picture, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatal(err)
+	}
+	small, err := jpeg.Decode(bytes.NewReader(shrink(big.Bytes(), 1024)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := small.Bounds().Size(); size.X != 1024 || size.Y != 768 {
+		t.Errorf("shrunk to %v", size)
+	}
+	if r, _, b, _ := small.At(100, 400).RGBA(); r>>8 < 200 || b>>8 > 60 {
+		t.Errorf("the left is no longer red: %d %d", r>>8, b>>8)
+	}
+	if r, _, b, _ := small.At(900, 400).RGBA(); b>>8 < 200 || r>>8 > 60 {
+		t.Errorf("the right is no longer blue: %d %d", r>>8, b>>8)
+	}
+	// Upright photos keep their shape, small ones and things that are no photos are left alone.
+	upright := image.NewRGBA(image.Rect(0, 0, 600, 2000))
+	var tall bytes.Buffer
+	_ = jpeg.Encode(&tall, upright, nil)
+	if config, _ := jpeg.DecodeConfig(bytes.NewReader(shrink(tall.Bytes(), 1024))); config.Width != 307 || config.Height != 1024 {
+		t.Errorf("an upright photo became %dx%d", config.Width, config.Height)
+	}
+	if !bytes.Equal(shrink(big.Bytes(), 1600), big.Bytes()) || !bytes.Equal(shrink(testJPEG, 1024), testJPEG) {
+		t.Error("a photo that needed no shrinking was changed")
+	}
+	// And the recognizer behind it gets the small one.
+	var got int
+	seen := shrinking{side: 1024, inner: fakeRecognizer(func(_ context.Context, photo []byte, _ int) (Recognition, error) {
+		got = len(photo)
+		return Recognition{ShortName: "x"}, nil
+	})}
+	if _, err := seen.Recognize(context.Background(), big.Bytes(), 1); err != nil || got == 0 || got >= big.Len() {
+		t.Errorf("the model got %d bytes of %d, %v", got, big.Len(), err)
+	}
+}

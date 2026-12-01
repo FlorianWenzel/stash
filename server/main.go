@@ -15,6 +15,7 @@
 //	ANTHROPIC_API_KEY  lets Claude name the items directly; without either they are just numbered
 //	STASH_MODEL        which model (default claude-opus-5-5, over OpenRouter anthropic/claude-opus-5.5)
 //	OPENROUTER_BASE_URL another address for OpenRouter, for tests
+//	STASH_MODEL_PIXELS the longer side of the copy of a photo the model is shown (default 1024)
 //	ANTHROPIC_BASE_URL another address for the Claude API, for tests
 //	STASH_PUBLIC_URL   how the outside world reaches this server, for the photo links
 //	                   given to agents (default: as the request came in)
@@ -637,6 +638,14 @@ func main() {
 		log.Printf("items are named by %s", claude.model)
 	} else {
 		log.Printf("no OPENROUTER_API_KEY or ANTHROPIC_API_KEY: items are only numbered")
+	}
+	if _, stub := recognizer.(stubRecognizer); !stub {
+		side := defaultModelSide
+		if wanted, err := strconv.Atoi(os.Getenv("STASH_MODEL_PIXELS")); err == nil && wanted >= 256 {
+			side = wanted
+		}
+		recognizer = shrinking{inner: recognizer, side: side}
+		log.Printf("the model is shown photos of at most %d pixels a side", side)
 	}
 	httpServer := &http.Server{
 		Addr: ":" + port,
