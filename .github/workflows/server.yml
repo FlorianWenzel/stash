@@ -1,0 +1,54 @@
+name: server
+on:
+  push:
+    branches: [develop, main]
+    paths: ["server/**", ".github/workflows/server.yml"]
+  pull_request:
+    paths: ["server/**"]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      # For the tests of storing and searching; without it they skip.
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: stash
+          POSTGRES_PASSWORD: stash
+          POSTGRES_DB: stash
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U stash" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      STASH_TEST_DATABASE_URL: postgres://stash:stash@localhost:5432/stash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+      - run: test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
+        working-directory: server
+  image:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: server
+          push: true
+          tags: |
+            ghcr.io/florianwenzel/stash:${{ github.sha }}
+            ghcr.io/florianwenzel/stash:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Backend for stash, a home inventory of numbered boxes

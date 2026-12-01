@@ -1,0 +1,14 @@
+.DS_Store
+
+# Firmware: build output, and what is specific to one knob
+firmware/target/
+firmware/device.key
+firmware/server.host
+firmware/tools/fonts/*.ttf
+preview.png
+
+# Server
+server/data/
+
+# The API token of the author's own server
+stash.token

@@ -1,0 +1,407 @@
+//! The knob of the stash station.
+//!
+//! Turn to a box number, tap the glass, and the camera takes a photo of what
+//! is on the tray. A moment later the knob shows what the server made of it:
+//! tap to keep it, turn to see the other guesses, hold a finger on the glass
+//! to throw it away. Left alone, it is kept after ten seconds.
+//!
+//! What the screens look like is in `ui.rs`, the Wi-Fi and the server
+//! connection in `net.rs`, the hardware in `board.rs`.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use embassy_executor::Spawner;
+use embassy_time::{Duration, Instant, Timer};
+use esp_backtrace as _;
+use esp_hal::clock::CpuClock;
+use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
+use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+use esp_hal::pcnt::{Pcnt, channel};
+use esp_hal::spi::Mode as SpiMode;
+use esp_hal::spi::master::{Config as SpiConfig, Spi};
+use esp_hal::time::Rate;
+use esp_hal::timer::timg::TimerGroup;
+use esp_hal::{dma_rx_buffer, dma_tx_buffer};
+use knob::board::{Feel, Hands, Lcd};
+use knob::net;
+use knob::paint::{H, W};
+use knob::proto::{self, BoxInfo, Capture, Incoming};
+use knob::ui::{self, Screen};
+use log::info;
+use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+/// The picture goes to the display in strips of this many rows.
+const STRIP_ROWS: usize = 40;
+/// Set to -1 if the numbers go down when the knob is turned clockwise.
+const KNOB_DIRECTION: i32 = 1;
+
+const FRAME: Duration = Duration::from_millis(40);
+/// A touch shorter than this is a tap.
+const TAP: Duration = Duration::from_millis(400);
+/// Holding a finger down this long starts the "throw away" ring...
+const HOLD_STARTS: Duration = Duration::from_millis(250);
+/// ...and this long throws the item away.
+const HOLD_ENDS: Duration = Duration::from_millis(1000);
+/// A result nobody touches is kept after this long.
+const KEEP_AFTER: Duration = Duration::from_secs(10);
+/// Give up waiting for the server's answer to a capture.
+const BUSY_LIMIT: Duration = Duration::from_secs(45);
+
+enum Mode {
+    Select,
+    Busy { number: u32, thinking: bool, since: Instant },
+    Result { capture: Capture, choice: usize, since: Instant },
+    Stored { number: u32, short: String, since: Instant },
+    Discarded { since: Instant },
+    Failed { error: String, since: Instant },
+}
+
+/// The name and detail of guess `choice` (0 is the first one).
+fn guess(capture: &Capture, choice: usize) -> (&str, &str) {
+    match choice.checked_sub(1).and_then(|i| capture.alternatives.get(i)) {
+        Some(other) => (&other.short_name, &other.detail),
+        None => (&capture.short_name, &capture.detail),
+    }
+}
+
+/// The code a phone scans to join the knob's own hotspot.
+fn hotspot_code() -> (i32, Vec<bool>) {
+    const LARGEST: Version = Version::new(6);
+    let join = format!("WIFI:T:WPA;S:{};P:{};;", net::HOTSPOT_NAME, net::HOTSPOT_PASSWORD);
+    let mut scratch = [0u8; LARGEST.buffer_len()];
+    let mut squares = [0u8; LARGEST.buffer_len()];
+    match QrCode::encode_text(
+        &join,
+        &mut scratch,
+        &mut squares,
+        QrCodeEcc::Low,
+        Version::MIN,
+        LARGEST,
+        None,
+        true,
+    ) {
+        Ok(code) => {
+            let side = code.size();
+            (side, (0..side * side).map(|i| code.get_module(i % side, i / side)).collect())
+        }
+        Err(_) => (0, Vec::new()),
+    }
+}
+
+#[esp_rtos::main]
+async fn main(spawner: Spawner) -> ! {
+    esp_println::logger::init_logger_from_env();
+    let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+
+    // Memory for the Wi-Fi driver, the server's messages and the pictures' shapes.
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
+    esp_alloc::heap_allocator!(size: 96 * 1024);
+
+    let timg0 = TimerGroup::new(p.TIMG0);
+    esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
+
+    // Display
+    let out = OutputConfig::default();
+    let mut backlight = Output::new(p.GPIO47, Level::Low, out);
+    let mut reset = Output::new(p.GPIO21, Level::High, out);
+    let cs = Output::new(p.GPIO14, Level::High, out);
+    let spi = Spi::new(
+        p.SPI2,
+        SpiConfig::default().with_frequency(Rate::from_mhz(40)).with_mode(SpiMode::_0),
+    )
+    .expect("display bus")
+    .with_sck(p.GPIO13)
+    .with_sio0(p.GPIO15)
+    .with_sio1(p.GPIO16)
+    .with_sio2(p.GPIO17)
+    .with_sio3(p.GPIO18)
+    .with_dma(p.DMA_CH0)
+    .with_buffers(
+        dma_rx_buffer!(4).expect("display buffer"),
+        dma_tx_buffer!(STRIP_ROWS * W * 2).expect("display buffer"),
+    );
+    let mut lcd = Lcd::new(spi, cs);
+    lcd.start(&mut reset);
+
+    // Touch and vibration
+    let i2c = I2c::new(p.I2C0, I2cConfig::default().with_frequency(Rate::from_khz(400)))
+        .expect("touch bus")
+        .with_sda(p.GPIO11)
+        .with_scl(p.GPIO12);
+    let mut hands = Hands::new(i2c);
+
+    // The knob is not the usual kind of encoder: each step one way is a low
+    // pulse on one line, each step the other way a low pulse on the other.
+    // A pulse counter counts the one up and the other down.
+    let pull_up = InputConfig::default().with_pull(Pull::Up);
+    let line_a = Input::new(p.GPIO8, pull_up);
+    let line_b = Input::new(p.GPIO7, pull_up);
+    let pcnt = Pcnt::new(p.PCNT);
+    let steps = pcnt.unit0;
+    let _ = steps.set_low_limit(Some(-30000));
+    let _ = steps.set_high_limit(Some(30000));
+    let _ = steps.set_filter(Some(1023));
+    steps.channel0.set_edge_signal(line_a.peripheral_input());
+    steps.channel0.set_ctrl_mode(channel::CtrlMode::Keep, channel::CtrlMode::Keep);
+    steps.channel0.set_input_mode(channel::EdgeMode::Increment, channel::EdgeMode::Hold);
+    steps.channel1.set_edge_signal(line_b.peripheral_input());
+    steps.channel1.set_ctrl_mode(channel::CtrlMode::Keep, channel::CtrlMode::Keep);
+    steps.channel1.set_input_mode(channel::EdgeMode::Decrement, channel::EdgeMode::Hold);
+    steps.clear();
+    steps.resume();
+
+    // Wi-Fi, the setup hotspot and the connection to the server run
+    // alongside the loop below.
+    let home_network = net::start(spawner, p.WIFI, p.FLASH);
+    info!("knob started");
+
+    let (code_side, code) = hotspot_code();
+    let hotspot = format!("{}  ·  {}", net::HOTSPOT_NAME, net::HOTSPOT_PASSWORD);
+    let mut strip = vec![0u8; STRIP_ROWS * W * 2];
+
+    // What the server has told us.
+    let mut boxes: Vec<BoxInfo> = Vec::new();
+    let mut camera = false;
+    let mut have_boxes = false;
+    // Where the knob stands: an index into `boxes`, or one past the end for
+    // "a new box". `chosen` is the same as a box number, to find the place
+    // again when the list changes.
+    let mut place = 0usize;
+    let mut chosen: Option<u32> = None;
+
+    let mut mode = Mode::Select;
+    let mut was_online = false;
+    let mut last_steps = steps.value();
+    let mut pressed: Option<Instant> = None;
+    let mut dirty = true;
+    let mut drawn = Instant::now();
+    let mut lit = false;
+    let started = Instant::now();
+
+    loop {
+        let now = Instant::now();
+        let online = net::server_reached();
+        if online != was_online {
+            was_online = online;
+            dirty = true;
+            if !online {
+                // Whatever was going on, the server no longer tells us about it.
+                mode = Mode::Select;
+            }
+        }
+
+        // The knob
+        let count = steps.value();
+        let mut turned = count.wrapping_sub(last_steps) as i32 * KNOB_DIRECTION;
+        last_steps = count;
+        if turned.abs() > 1000 {
+            turned = 0; // the counter started again at its limit
+        }
+
+        // The glass: a tap is a short touch, noticed when the finger lifts
+        let touching = hands.touched();
+        let mut tapped = false;
+        match (pressed, touching) {
+            (None, true) => pressed = Some(now),
+            (Some(since), false) => {
+                tapped = now - since < TAP;
+                pressed = None;
+                dirty = true;
+            }
+            _ => {}
+        }
+        let held = pressed.map_or(Duration::from_ticks(0), |since| now - since);
+
+        // The server
+        while let Ok(message) = net::FROM_SERVER.try_receive() {
+            dirty = true;
+            match message {
+                Incoming::Boxes { boxes: list, recent } => {
+                    boxes = list;
+                    if !have_boxes {
+                        have_boxes = true;
+                        chosen = recent.first().copied().or(boxes.first().map(|b| b.id));
+                    }
+                    place = match chosen {
+                        Some(number) => boxes.iter().position(|b| b.id == number).unwrap_or(0),
+                        None => boxes.len(),
+                    };
+                }
+                Incoming::Camera { online } => camera = online,
+                Incoming::Capture(capture) => match capture.state.as_str() {
+                    "waiting" | "processing" => {
+                        let since = match mode {
+                            Mode::Busy { since, .. } => since,
+                            _ => now,
+                        };
+                        if matches!(mode, Mode::Select | Mode::Busy { .. }) {
+                            chosen = Some(capture.number);
+                            mode = Mode::Busy {
+                                number: capture.number,
+                                thinking: capture.state == "processing",
+                                since,
+                            };
+                        }
+                    }
+                    "done" => {
+                        if matches!(mode, Mode::Select | Mode::Busy { .. }) {
+                            chosen = Some(capture.number);
+                            hands.feel(Feel::Click);
+                            mode = Mode::Result { capture, choice: 0, since: now };
+                        }
+                    }
+                    "failed" => {
+                        if matches!(mode, Mode::Busy { .. }) {
+                            hands.feel(Feel::Buzz);
+                            mode = Mode::Failed { error: capture.error, since: now };
+                        }
+                    }
+                    _ => {}
+                },
+                Incoming::Pong | Incoming::Unknown => {}
+            }
+        }
+
+        // What turning, tapping and time do in each mode
+        let mut next: Option<Mode> = None;
+        match &mut mode {
+            Mode::Select => {
+                if turned != 0 && online {
+                    let last = boxes.len() as i32; // one past the end: a new box
+                    let to = (place as i32 + turned).clamp(0, last) as usize;
+                    if to != place {
+                        place = to;
+                        chosen = boxes.get(place).map(|b| b.id);
+                        hands.feel(Feel::Tick);
+                        dirty = true;
+                    }
+                }
+                if tapped && online {
+                    let _ = net::TO_SERVER.try_send(proto::capture(chosen));
+                    hands.feel(Feel::Click);
+                    next = Some(Mode::Busy { number: chosen.unwrap_or(0), thinking: false, since: now });
+                }
+            }
+            Mode::Busy { since, .. } => {
+                if now - *since > BUSY_LIMIT {
+                    hands.feel(Feel::Buzz);
+                    next = Some(Mode::Failed { error: String::from("no answer"), since: now });
+                }
+            }
+            Mode::Result { capture, choice, since } => {
+                let choices = 1 + capture.alternatives.len();
+                if turned != 0 && choices > 1 {
+                    *choice = (*choice as i32 + turned).rem_euclid(choices as i32) as usize;
+                    *since = now; // looking at another guess: start the ten seconds again
+                    hands.feel(Feel::Tick);
+                    dirty = true;
+                }
+                if held >= HOLD_ENDS {
+                    let _ = net::TO_SERVER.try_send(proto::discard(&capture.id));
+                    hands.feel(Feel::Buzz);
+                    pressed = None;
+                    next = Some(Mode::Discarded { since: now });
+                } else if tapped || (pressed.is_none() && now - *since > KEEP_AFTER) {
+                    let _ = net::TO_SERVER.try_send(proto::accept(&capture.id, *choice));
+                    hands.feel(Feel::Click);
+                    next = Some(Mode::Stored {
+                        number: capture.number,
+                        short: String::from(guess(capture, *choice).0),
+                        since: now,
+                    });
+                }
+            }
+            Mode::Stored { since, .. } => {
+                if tapped || now - *since > Duration::from_millis(1600) {
+                    next = Some(Mode::Select);
+                }
+            }
+            Mode::Discarded { since } => {
+                if tapped || now - *since > Duration::from_millis(1200) {
+                    next = Some(Mode::Select);
+                }
+            }
+            Mode::Failed { since, .. } => {
+                if tapped || now - *since > Duration::from_secs(4) {
+                    next = Some(Mode::Select);
+                }
+            }
+        }
+        if let Some(next) = next {
+            mode = next;
+            dirty = true;
+        }
+
+        // Draw, if something changed or something on the screen moves
+        let moving = !online || matches!(mode, Mode::Busy { .. } | Mode::Result { .. });
+        if (dirty || moving) && (now - drawn >= FRAME || !lit) {
+            let spin = (now - started).as_millis() as f32 / 1400.0;
+            let screen = if net::setup_mode() && !online {
+                Screen::Setup { side: code_side, dark: &code, hotspot: &hotspot }
+            } else if !online || !have_boxes {
+                let what = if home_network.is_config_up() { "reaching the server" } else { "joining Wi-Fi" };
+                Screen::Connecting { spin, what }
+            } else {
+                match &mode {
+                    Mode::Select => {
+                        let here = boxes.get(place);
+                        Screen::Select {
+                            number: here.map(|b| b.id),
+                            name: here.map_or("", |b| b.name.as_str()),
+                            count: here.map_or(0, |b| b.count),
+                            place,
+                            places: boxes.len() + 1,
+                            camera,
+                        }
+                    }
+                    Mode::Busy { number, thinking, .. } => Screen::Busy { number: *number, thinking: *thinking, spin },
+                    Mode::Result { capture, choice, since } => {
+                        let (short, detail) = guess(capture, *choice);
+                        let hold = if held > HOLD_STARTS {
+                            (held - HOLD_STARTS).as_millis() as f32 / (HOLD_ENDS - HOLD_STARTS).as_millis() as f32
+                        } else {
+                            0.0
+                        };
+                        Screen::Result {
+                            number: capture.number,
+                            short,
+                            detail,
+                            choice: *choice,
+                            choices: 1 + capture.alternatives.len(),
+                            left: 1.0 - (now - *since).as_millis() as f32 / KEEP_AFTER.as_millis() as f32,
+                            hold,
+                        }
+                    }
+                    Mode::Stored { number, short, .. } => Screen::Stored { number: *number, short },
+                    Mode::Discarded { .. } => Screen::Discarded,
+                    Mode::Failed { error, .. } => Screen::Failed { error },
+                }
+            };
+            let scene = ui::scene(&screen);
+            for i in 0..H / STRIP_ROWS {
+                scene.render(i * STRIP_ROWS, STRIP_ROWS, &mut strip);
+                lcd.pixels(i == 0, &strip);
+                // let the Wi-Fi have a turn between strips
+                embassy_futures::yield_now().await;
+            }
+            if !lit {
+                backlight.set_high();
+                lit = true;
+            }
+            drawn = now;
+            dirty = false;
+        }
+
+        Timer::after(Duration::from_millis(4)).await;
+    }
+}

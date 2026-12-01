@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up Stash</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f3f3f5; color: #1c1c1f; font: 17px/1.4 system-ui, -apple-system, sans-serif; }
+  header { background: #326ce5; color: #fff; padding: 18px 16px; }
+  h1 { margin: 0; font-size: 21px; }
+  header p { margin: 4px 0 0; font-size: 15px; }
+  main { max-width: 460px; margin: 0 auto; padding: 16px; }
+  section { background: #fff; border: 1px solid #e4e4e8; border-radius: 14px; padding: 14px; margin-bottom: 14px; }
+  h2 { margin: 0 0 10px; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: #6d6d75; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li button {
+    display: flex; justify-content: space-between; gap: 10px; width: 100%;
+    font: inherit; color: inherit; text-align: left;
+    background: none; border: 0; border-top: 1px solid #e4e4e8; padding: 13px 2px;
+  }
+  li:first-child button { border-top: 0; }
+  li button[aria-pressed="true"] { font-weight: 700; color: #326ce5; }
+  li span:last-child { color: #6d6d75; font-size: 14px; white-space: nowrap; }
+  label { display: block; margin: 0 0 6px; font-size: 15px; color: #6d6d75; }
+  input { font: inherit; width: 100%; padding: 11px; border: 2px solid #e4e4e8; border-radius: 10px; margin-bottom: 12px; }
+  .main { font: inherit; font-weight: 700; width: 100%; padding: 14px; border: 0; border-radius: 12px; background: #326ce5; color: #fff; }
+  .plain { font: inherit; background: none; border: 0; color: #0066b2; padding: 8px 0 0; }
+  button:disabled { opacity: 0.5; }
+  .note { color: #6d6d75; font-size: 15px; margin: 0; }
+  .show { display: flex; align-items: center; gap: 8px; margin: -4px 0 12px; font-size: 15px; color: #6d6d75; }
+  .show input { width: auto; margin: 0; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Set up Stash</h1>
+  <p>Which Wi-Fi should the knob join?</p>
+</header>
+<main>
+  <section id="done" hidden>
+    <h2>Saved</h2>
+    <p class="note">The knob now restarts and joins <strong id="chosen"></strong>.
+    If that fails, it opens its own Wi-Fi “Stash” again after about a minute.</p>
+  </section>
+
+  <div id="form">
+    <section>
+      <h2>Wi-Fi nearby</h2>
+      <ul id="networks"><li><p class="note">Searching …</p></li></ul>
+      <button class="plain" id="rescan">Search again</button>
+    </section>
+    <section>
+      <label for="name">Wi-Fi name</label>
+      <input id="name" maxlength="32" autocapitalize="none" autocorrect="off" spellcheck="false">
+      <label for="password">Password</label>
+      <input id="password" type="password" maxlength="64" autocapitalize="none" autocorrect="off" spellcheck="false">
+      <div class="show"><input type="checkbox" id="reveal"><label for="reveal" style="margin:0">Show password</label></div>
+      <button class="main" id="save">Connect</button>
+      <p class="note" id="problem" style="margin-top:10px" hidden></p>
+    </section>
+    <p class="note">The knob only does 2.4 GHz Wi-Fi. If your router has separate names for 2.4 and 5 GHz, pick the 2.4 GHz one.</p>
+  </div>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  // The longest a name or password may be is counted in bytes, not letters.
+  const bytes = (text) => new TextEncoder().encode(text).length;
+
+  function bars(signal) {
+    return signal > -60 ? "strong" : signal > -75 ? "medium" : "weak";
+  }
+
+  async function load() {
+    try {
+      const data = await (await fetch("/networks")).json();
+      const list = $("networks");
+      list.replaceChildren();
+      if (data.networks.length === 0) {
+        const item = document.createElement("li");
+        item.innerHTML = '<p class="note">None found. Type the name below or search again.</p>';
+        list.append(item);
+      }
+      for (const network of data.networks) {
+        const item = document.createElement("li");
+        const button = document.createElement("button");
+        const name = document.createElement("span");
+        name.textContent = network.name;
+        const info = document.createElement("span");
+        info.textContent = (network.locked ? "🔒 " : "") + bars(network.signal);
+        button.append(name, info);
+        button.onclick = () => {
+          $("name").value = network.name;
+          for (const other of list.querySelectorAll("button")) other.setAttribute("aria-pressed", "false");
+          button.setAttribute("aria-pressed", "true");
+          $("password").focus();
+        };
+        item.append(button);
+        list.append(item);
+      }
+      if (!$("name").value && data.saved) $("name").value = data.saved;
+    } catch {
+      // The knob is busy (searching, or answering something else): try again.
+      setTimeout(load, 1500);
+    }
+  }
+
+  $("rescan").onclick = async () => {
+    $("rescan").disabled = true;
+    try { await fetch("/rescan", { method: "POST" }); } catch {}
+    // Searching interrupts the knob's own Wi-Fi for a few seconds.
+    setTimeout(async () => { await load(); $("rescan").disabled = false; }, 6000);
+  };
+
+  $("reveal").onchange = (event) => { $("password").type = event.target.checked ? "text" : "password"; };
+
+  $("save").onclick = async () => {
+    const name = $("name").value;
+    const password = $("password").value;
+    const problem = $("problem");
+    problem.hidden = true;
+    const complain = (text) => { problem.textContent = text; problem.hidden = false; };
+    if (!name) return complain("Pick a Wi-Fi or type its name.");
+    if (bytes(name) > 32) return complain("That name is too long.");
+    if (password && (bytes(password) < 8 || bytes(password) > 64)) {
+      return complain("Wi-Fi passwords have 8 to 64 characters.");
+    }
+    $("save").disabled = true;
+    try {
+      const response = await fetch("/wifi", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ name, password }),
+      });
+      if (!response.ok) throw new Error();
+      $("chosen").textContent = name;
+      $("form").hidden = true;
+      $("done").hidden = false;
+    } catch {
+      complain("That did not work. Please try again.");
+      $("save").disabled = false;
+    }
+  };
+
+  load();
+})();
+</script>
+</body>
+</html>

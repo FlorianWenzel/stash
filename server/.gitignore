@@ -1,0 +1,5 @@
+# What running the server here leaves behind
+/data/
+/stash
+/server
+*.test

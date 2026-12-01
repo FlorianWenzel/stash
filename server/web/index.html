@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>stash</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='9' width='26' height='19' rx='3' fill='%23c2571a'/%3E%3Crect x='1' y='5' width='30' height='7' rx='2' fill='%23e07a3a'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #f6f4ef; --card: #ffffff; --ink: #1d1b18; --soft: #6d675e; --line: #e2ddd3;
+  --accent: #c2571a; --accent-ink: #ffffff; --danger: #b3261e; --chip: #ece7dc;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #171614; --card: #22201d; --ink: #f0ece4; --soft: #a39c90; --line: #35322d;
+    --accent: #f08a4b; --accent-ink: #1d1b18; --danger: #ff8a80; --chip: #2d2a26;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 720px; margin: 0 auto; padding: 16px 16px 64px; }
+header { display: flex; align-items: baseline; justify-content: space-between; margin: 8px 0 16px; }
+h1 { font-size: 22px; margin: 0; letter-spacing: -0.02em; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--soft); margin: 28px 0 10px; font-weight: 600; }
+button, input, select { font: inherit; color: inherit; }
+input[type=text], input[type=search], input[type=password], input[type=number] {
+  width: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); min-width: 0;
+}
+input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button { padding: 10px 16px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); cursor: pointer; }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+button.danger { color: var(--danger); }
+button.link { border: 0; background: none; padding: 4px; color: var(--soft); text-decoration: underline; }
+.boxes { display: flex; flex-wrap: wrap; gap: 8px; }
+.box { background: var(--chip); border: 0; border-radius: 999px; padding: 7px 13px; font-size: 14px; }
+.box b { font-variant-numeric: tabular-nums; }
+.box span { color: var(--soft); }
+.box[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); }
+.box[aria-pressed=true] span { color: inherit; opacity: .8; }
+ul.items { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.item { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+.item > button { display: flex; gap: 12px; align-items: center; width: 100%; text-align: left; border: 0; border-radius: 0; background: none; padding: 10px; }
+.thumb { width: 64px; height: 64px; flex: none; border-radius: 10px; object-fit: cover; background: var(--chip); }
+.what { min-width: 0; flex: 1; }
+.name { font-weight: 600; overflow-wrap: anywhere; }
+.name small { font-weight: 400; color: var(--soft); font-size: 14px; margin-left: 6px; }
+.where { color: var(--soft); font-size: 14px; }
+.boxno { flex: none; font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--accent); padding: 0 6px; }
+.edit { border-top: 1px solid var(--line); padding: 12px; display: grid; gap: 10px; }
+.edit p { margin: 0; color: var(--soft); font-size: 14px; }
+.edit label { display: grid; gap: 4px; font-size: 13px; color: var(--soft); }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
+.row label { flex: 1 1 120px; }
+.row .grow { flex: 1; }
+.empty, .hint { color: var(--soft); text-align: center; padding: 24px 0; }
+.error { color: var(--danger); min-height: 1.4em; font-size: 14px; }
+#login { max-width: 360px; margin: 18vh auto 0; display: grid; gap: 12px; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <form id="login" hidden>
+    <h1>stash</h1>
+    <label for="token">Token</label>
+    <input id="token" type="password" autocomplete="current-password" required>
+    <button class="primary">Open</button>
+    <div class="error" id="login-error" role="alert"></div>
+  </form>
+
+  <div id="app" hidden>
+    <header>
+      <h1>stash</h1>
+      <button class="link" id="logout">Log out</button>
+    </header>
+    <input id="q" type="search" placeholder="What are you looking for?" autocomplete="off" autofocus aria-label="Search">
+    <div class="error" id="error" role="alert"></div>
+    <h2 id="heading">Newest</h2>
+    <ul class="items" id="items"></ul>
+    <h2>Boxes</h2>
+    <div class="boxes" id="boxes"></div>
+    <p class="hint" id="box-tools" hidden><button class="link" id="rename">Rename this box</button></p>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let boxes = [], openBox = null, openItem = null, timer = null, latest = 0;
+
+// el makes an element; text only ever goes in as text, never as markup.
+function el(tag, props = {}, ...children) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+}
+
+async function api(method, path, body) {
+  const response = await fetch(path, {
+    method, headers: body ? {"Content-Type": "application/json"} : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (response.status === 401) { showLogin(); throw new Error("Please log in."); }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "Request failed (" + response.status + ")");
+  return data;
+}
+
+function showLogin() { $("app").hidden = true; $("login").hidden = false; $("token").focus(); }
+function fail(error) { $("error").textContent = error.message; }
+
+$("login").addEventListener("submit", async event => {
+  event.preventDefault();
+  const response = await fetch("/login", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({token: $("token").value})});
+  if (!response.ok) { $("login-error").textContent = "That is not the token."; return; }
+  $("token").value = ""; $("login-error").textContent = "";
+  start();
+});
+$("logout").addEventListener("click", async () => { await fetch("/logout", {method: "POST"}); showLogin(); });
+
+const boxName = id => (boxes.find(b => b.id === id) || {}).name || "";
+const date = iso => new Date(iso).toLocaleDateString(undefined, {year: "numeric", month: "short", day: "numeric"});
+
+async function loadBoxes() {
+  boxes = (await api("GET", "/api/boxes")).boxes;
+  $("boxes").replaceChildren(...boxes.map(b => {
+    const chip = el("button", {className: "box", type: "button"}, el("b", {}, String(b.id)), " ", b.name ? b.name + " " : "", el("span", {}, "· " + b.count));
+    chip.setAttribute("aria-pressed", String(openBox === b.id));
+    chip.addEventListener("click", () => { openBox = openBox === b.id ? null : b.id; $("q").value = ""; refresh(); });
+    return chip;
+  }));
+  if (!boxes.length) $("boxes").replaceChildren(el("div", {className: "hint"}, "No boxes yet. Store something at the station or on /cam."));
+  $("box-tools").hidden = openBox === null;
+}
+
+async function loadItems() {
+  const mine = ++latest, q = $("q").value.trim();
+  let items, heading;
+  if (openBox !== null && !q) {
+    items = (await api("GET", "/api/boxes/" + openBox)).items;
+    heading = "Box " + openBox + (boxName(openBox) ? " · " + boxName(openBox) : "");
+  } else {
+    items = (await api("GET", "/api/search?limit=30&q=" + encodeURIComponent(q))).items;
+    heading = q ? "Found" : "Newest";
+  }
+  if (mine !== latest) return; // an answer to something typed earlier
+  $("heading").textContent = heading;
+  $("items").replaceChildren(...items.map(render));
+  if (!items.length) $("items").replaceChildren(el("li", {className: "empty"}, q ? "Nothing found. Try another word, German or English." : "Nothing here yet."));
+}
+
+function render(item) {
+  const name = el("div", {className: "name"}, item.short_name);
+  if (item.detail) name.append(el("small", {}, item.detail));
+  const thumb = item.photo ? el("img", {className: "thumb", src: item.photo, alt: "", loading: "lazy"}) : el("div", {className: "thumb"});
+  const where = "Box " + item.box + (boxName(item.box) ? " · " + boxName(item.box) : "") + " · " + date(item.stored_at);
+  const head = el("button", {type: "button"}, thumb, el("div", {className: "what"}, name, el("div", {className: "where"}, where)), el("div", {className: "boxno", title: "Box"}, String(item.box)));
+  const li = el("li", {className: "item"}, head);
+  head.setAttribute("aria-expanded", String(openItem === item.id));
+  head.addEventListener("click", () => { openItem = openItem === item.id ? null : item.id; loadItems().catch(fail); });
+  if (openItem === item.id) li.append(editor(item));
+  return li;
+}
+
+function editor(item) {
+  const name = el("input", {type: "text", value: item.short_name, maxLength: 20, required: true});
+  const detail = el("input", {type: "text", value: item.detail, maxLength: 20});
+  const box = el("input", {type: "number", value: item.box, min: 1, max: 99999, inputMode: "numeric"});
+  const save = el("button", {className: "primary"}, "Save");
+  const remove = el("button", {className: "danger", type: "button"}, "Delete");
+  const form = el("form", {className: "edit"});
+  if (item.description) form.append(el("p", {}, item.description));
+  if (item.tags.length) form.append(el("p", {}, item.tags.join(" · ")));
+  if (item.photo) form.append(el("p", {}, el("a", {href: item.photo, target: "_blank", rel: "noopener"}, "Open the photo")));
+  form.append(
+    el("div", {className: "row"}, el("label", {}, "Name", name), el("label", {}, "Detail", detail), el("label", {style: "flex: 0 1 96px"}, "Box", box)),
+    el("div", {className: "row"}, remove, el("span", {className: "grow"}), save));
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const patch = {short_name: name.value, detail: detail.value};
+    if (Number(box.value) !== item.box) patch.box = Number(box.value);
+    try { await api("PATCH", "/api/items/" + item.id, patch); openItem = null; $("error").textContent = ""; await refresh(); } catch (e) { fail(e); }
+  });
+  remove.addEventListener("click", async () => {
+    if (!confirm("Delete “" + item.short_name + "” and its photo? This cannot be undone.")) return;
+    try { await api("DELETE", "/api/items/" + item.id); openItem = null; await refresh(); } catch (e) { fail(e); }
+  });
+  return form;
+}
+
+$("rename").addEventListener("click", async () => {
+  const name = prompt("Name for box " + openBox + " (at most 24 characters):", boxName(openBox));
+  if (name === null) return;
+  try { await api("PATCH", "/api/boxes/" + openBox, {name}); $("error").textContent = ""; await refresh(); } catch (e) { fail(e); }
+});
+
+$("q").addEventListener("input", () => {
+  clearTimeout(timer);
+  timer = setTimeout(() => { if ($("q").value.trim()) openBox = null; refresh(); }, 150);
+});
+
+async function refresh() {
+  try { await loadBoxes(); await loadItems(); } catch (e) { fail(e); }
+}
+
+async function start() {
+  try {
+    await loadBoxes();
+    $("login").hidden = true; $("app").hidden = false;
+    await loadItems();
+  } catch (e) { if ($("login").hidden) { $("app").hidden = false; fail(e); } }
+}
+start();
+</script>
+</body>
+</html>

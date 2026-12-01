@@ -1,0 +1,215 @@
+# An example of running stash on Kubernetes: the server, and a Postgres of
+# its own. Create the secret first:
+#
+#   kubectl create namespace stash   # or let this file do it
+#   PGPASS="$(openssl rand -hex 24)"
+#   kubectl -n stash create secret generic stash \
+#     --from-literal=STASH_TOKEN="$(openssl rand -hex 24)" \
+#     --from-literal=STASH_DEVICE_KEY="$(cat firmware/device.key)" \
+#     --from-literal=POSTGRES_PASSWORD="$PGPASS" \
+#     --from-literal=DATABASE_URL="postgres://stash:$PGPASS@stash-postgres:5432/stash" \
+#     --from-literal=ANTHROPIC_API_KEY="sk-ant-..."   # leave out to have items only numbered
+#
+# Then put the Service "stash" behind HTTPS at the host name in
+# firmware/server.host, with whatever your cluster uses for that (Ingress,
+# Gateway API). Knob and camera each keep one WebSocket open (/device,
+# /camera); the phone-as-camera page /cam needs HTTPS to be given a camera.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: stash
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stash
+  namespace: stash
+spec:
+  selector:
+    app: stash
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stash-postgres
+  namespace: stash
+spec:
+  clusterIP: None
+  selector:
+    app: stash-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: stash-photos
+  namespace: stash
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: stash-postgres
+  namespace: stash
+spec:
+  serviceName: stash-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: stash-postgres
+  template:
+    metadata:
+      labels:
+        app: stash-postgres
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999 # "postgres" in the image
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:17
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: stash
+            - name: POSTGRES_DB
+              value: stash
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: stash
+                  key: POSTGRES_PASSWORD
+            # A directory below the mount, so that the volume's own
+            # lost+found is not in the way.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, stash, -d, stash]
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: [pg_isready, -U, stash, -d, stash]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              memory: 128Mi
+              cpu: 10m
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stash
+  namespace: stash
+spec:
+  # One only: the captures under way and the connections of knob and
+  # camera are kept in memory, and the photos are on one volume.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: stash
+  template:
+    metadata:
+      labels:
+        app: stash
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000 # so that the photo volume can be written to
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: stash
+          image: ghcr.io/florianwenzel/stash:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - containerPort: 8080
+          env:
+            - name: STASH_DATA_DIR
+              value: /data
+            # For the dates agents are told ("last stored ... on").
+            - name: TZ
+              value: Europe/Berlin
+            # How agents reach the photos; without it the address is taken
+            # from each request.
+            # - name: STASH_PUBLIC_URL
+            #   value: https://stash.example.org
+          # STASH_TOKEN, STASH_DEVICE_KEY, DATABASE_URL and, if wanted,
+          # ANTHROPIC_API_KEY.
+          envFrom:
+            - secretRef:
+                name: stash
+          volumeMounts:
+            - name: photos
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              memory: 64Mi
+              cpu: 10m
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: photos
+          persistentVolumeClaim:
+            claimName: stash-photos
