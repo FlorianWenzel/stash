@@ -12,6 +12,8 @@ RUN CGO_ENABLED=0 go test ./... \
 # web pages and the time zones are inside it. /data is where the photos go;
 # mount something lasting there.
 FROM scratch
+# The certificate authorities, for calling the vision model over HTTPS.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /stash /stash
 COPY --from=build --chown=1000:1000 /data /data
 USER 1000:1000

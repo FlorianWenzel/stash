@@ -379,9 +379,20 @@ type device struct {
 
 func (s *station) connect(path string) *device {
 	s.t.Helper()
+	count := func() int {
+		s.hub.mu.Lock()
+		defer s.hub.mu.Unlock()
+		return len(s.hub.knobs) + len(s.hub.cameras)
+	}
+	before := count()
 	d, status := dial(s.t, s.http.URL, path+"?key="+testKey)
 	if d == nil {
 		s.t.Fatalf("connecting to %s: status %d", path, status)
+	}
+	// The server answers the opening before it has taken the device in;
+	// wait until it has, or a capture started next may find no camera.
+	for deadline := time.Now().Add(5 * time.Second); count() == before && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
 	}
 	return d
 }
