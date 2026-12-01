@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -141,4 +145,59 @@ func TestAnItemCanBeLookedAtAgain(t *testing.T) {
 	if status, _ := s.request("POST", path, nil, nil); status != 401 {
 		t.Errorf("without the token it gave %d", status)
 	}
+}
+
+func TestPreviewGoesToKnobsThatAskForIt(t *testing.T) {
+	// A picture that is red on the left and blue on the right.
+	picture := image.NewRGBA(image.Rect(0, 0, 320, 240))
+	for y := range 240 {
+		for x := range 320 {
+			if x < 160 {
+				picture.Set(x, y, color.RGBA{255, 0, 0, 255})
+			} else {
+				picture.Set(x, y, color.RGBA{0, 0, 255, 255})
+			}
+		}
+	}
+	var data bytes.Buffer
+	if err := jpeg.Encode(&data, picture, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatal(err)
+	}
+	pieces, err := previewPieces(data.Bytes())
+	if err != nil || len(pieces) != previewSide/previewRows {
+		t.Fatalf("%d pieces, %v", len(pieces), err)
+	}
+	for i, piece := range pieces {
+		if len(piece) != 3+previewRows*previewSide*2 || piece[0] != 1 || int(piece[1]) != i*previewRows || piece[2] != previewRows {
+			t.Fatalf("piece %d: %d bytes, head %v", i, len(piece), piece[:3])
+		}
+	}
+	leftmost, rightmost := pieces[0][3:5], pieces[0][3+(previewSide-1)*2:3+previewSide*2]
+	if leftmost[0]&0xF8 != 0xF8 || rightmost[1]&0x1F != 0x1F || rightmost[0]&0xF8 != 0 {
+		t.Errorf("left pixel %x, right pixel %x", leftmost, rightmost)
+	}
+	if _, err := previewPieces([]byte("not a picture")); err == nil {
+		t.Error("something that is no JPEG was taken")
+	}
+
+	s := newStation(t, newMemStore(), nil)
+	asking := &client{out: make(chan []byte, 64), preview: true}
+	other := &client{out: make(chan []byte, 64)}
+	behind := &client{out: make(chan []byte, 8), preview: true} // no room for a whole picture
+	s.hub.mu.Lock()
+	for _, c := range []*client{asking, other, behind} {
+		s.hub.knobs[c] = struct{}{}
+	}
+	s.hub.mu.Unlock()
+	s.hub.Preview(data.Bytes())
+	s.hub.Preview(data.Bytes()) // too soon after the first: not passed on
+	if len(asking.out) != len(pieces) || len(other.out) != 0 || len(behind.out) != 0 {
+		t.Errorf("pieces queued: %d for the knob that asked, %d for one that did not, %d for one that is behind",
+			len(asking.out), len(other.out), len(behind.out))
+	}
+	s.hub.mu.Lock()
+	for _, c := range []*client{asking, other, behind} {
+		delete(s.hub.knobs, c)
+	}
+	s.hub.mu.Unlock()
 }

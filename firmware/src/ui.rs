@@ -16,6 +16,12 @@ const ACCENT: Rgb = (255, 96, 48);
 const GOOD: Rgb = (70, 220, 130);
 const BAD: Rgb = (255, 80, 80);
 
+/// The camera's picture: this many pixels a side, shown twice as large, as
+/// a disc of this radius.
+pub const PICTURE_SIDE: i32 = 140;
+pub const PICTURE_SCALE: i32 = 2;
+const PICTURE_RADIUS: i32 = 140;
+
 const RIM_IN: f32 = 167.0;
 const RIM_OUT: f32 = 175.0;
 
@@ -26,6 +32,9 @@ pub enum Screen<'a> {
     Connecting { spin: f32, what: &'a str },
     /// Choosing a box. `number` is `None` for "a new box".
     Select { number: Option<u32>, name: &'a str, count: u32, place: usize, places: usize, camera: bool },
+    /// Choosing a box while the camera shows what it sees: the picture in
+    /// the middle, the number below it.
+    Live { number: Option<u32>, place: usize, places: usize },
     /// Waiting for photo or recognition.
     Busy { number: u32, thinking: bool, spin: f32 },
     /// What was recognised. `left` runs from 1 to 0 until it is kept by
@@ -120,6 +129,21 @@ pub fn scene(screen: &Screen<'_>) -> Scene {
                     n => format!("{n} items"),
                 };
                 s.text(&SMALL, &items, 180, 304, DIM);
+            }
+        }
+        Screen::Live { number, place, places } => {
+            s.picture(PICTURE_RADIUS, PICTURE_SIDE, PICTURE_SCALE);
+            // a dark edge round the picture, which also smooths its outline
+            s.ring(PICTURE_RADIUS as f32 - 2.5, PICTURE_RADIUS as f32 + 1.5, (16, 17, 20));
+            s.ring(RIM_IN, RIM_OUT, TRACK);
+            let places = places.max(1) as f32;
+            let half = (0.5 / places).clamp(0.015, 0.25);
+            s.arc(RIM_IN, RIM_OUT, place as f32 / places, half, ACCENT);
+            // the number on a dark plate at the bottom, over the picture's edge
+            s.disc(180.0, 298.0, 40.0, (0, 0, 0));
+            match number {
+                Some(n) => s.text(&LARGE, &format!("{n}"), 180, 311, WHITE),
+                None => s.text(&LARGE, "+", 180, 310, ACCENT),
             }
         }
         Screen::Busy { number, thinking, spin } => {

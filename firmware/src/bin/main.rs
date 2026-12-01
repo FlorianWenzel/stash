@@ -52,6 +52,11 @@ const TAP: Duration = Duration::from_millis(400);
 const HOLD_STARTS: Duration = Duration::from_millis(250);
 /// ...and this long throws the item away.
 const HOLD_ENDS: Duration = Duration::from_millis(1000);
+/// After the knob was turned, the big number stays this long before the
+/// camera's picture comes back.
+const NUMBER_STAYS: Duration = Duration::from_millis(1500);
+/// A camera picture older than this is not shown any more.
+const PICTURE_STALE_MS: u32 = 3000;
 /// A result nobody touches is kept after this long.
 const KEEP_AFTER: Duration = Duration::from_secs(10);
 /// Give up waiting for the server's answer to a capture.
@@ -184,6 +189,8 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_steps = steps.value();
     let mut pressed: Option<Instant> = None;
     let mut dirty = true;
+    let mut turned_at = Instant::now();
+    let mut pictures_seen = 0u32;
     let mut drawn = Instant::now();
     let mut lit = false;
     let started = Instant::now();
@@ -279,6 +286,7 @@ async fn main(spawner: Spawner) -> ! {
                 if turned != 0 && online {
                     let last = boxes.len() as i32; // one past the end: a new box
                     let to = (place as i32 + turned).clamp(0, last) as usize;
+                    turned_at = now;
                     if to != place {
                         place = to;
                         chosen = boxes.get(place).map(|b| b.id);
@@ -342,8 +350,17 @@ async fn main(spawner: Spawner) -> ! {
             dirty = true;
         }
 
+        // The camera's picture, if a fresh one is there
+        let live = net::preview_age_ms() < PICTURE_STALE_MS;
+        if net::previews() != pictures_seen {
+            pictures_seen = net::previews();
+            dirty = true;
+        }
+
         // Draw, if something changed or something on the screen moves
-        let moving = !online || matches!(mode, Mode::Busy { .. } | Mode::Result { .. });
+        let moving = !online
+            || matches!(mode, Mode::Busy { .. } | Mode::Result { .. })
+            || (matches!(mode, Mode::Select) && now - turned_at < NUMBER_STAYS + FRAME + FRAME);
         if (dirty || moving) && (now - drawn >= FRAME || !lit) {
             let spin = (now - started).as_millis() as f32 / 1400.0;
             let screen = if net::setup_mode() && !online {
@@ -353,6 +370,11 @@ async fn main(spawner: Spawner) -> ! {
                 Screen::Connecting { spin, what }
             } else {
                 match &mode {
+                    Mode::Select if live && now - turned_at >= NUMBER_STAYS => Screen::Live {
+                        number: boxes.get(place).map(|b| b.id),
+                        place,
+                        places: boxes.len() + 1,
+                    },
                     Mode::Select => {
                         let here = boxes.get(place);
                         Screen::Select {
@@ -388,12 +410,15 @@ async fn main(spawner: Spawner) -> ! {
                 }
             };
             let scene = ui::scene(&screen);
+            // Held while drawing, so that a new picture does not arrive halfway down.
+            let picture = net::PREVIEW.lock().await;
             for i in 0..H / STRIP_ROWS {
-                scene.render(i * STRIP_ROWS, STRIP_ROWS, &mut strip);
+                scene.render(i * STRIP_ROWS, STRIP_ROWS, &mut strip, &picture[..]);
                 lcd.pixels(i == 0, &strip);
                 // let the Wi-Fi have a turn between strips
                 embassy_futures::yield_now().await;
             }
+            drop(picture);
             if !lit {
                 backlight.set_high();
                 lit = true;

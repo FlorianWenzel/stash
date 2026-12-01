@@ -24,8 +24,8 @@ const (
 	opClose  = 8
 	opPing   = 9
 	opPong   = 10
-	// The longest message a device may send.
-	maxIncoming = 4096
+	// The longest message a device may send: a camera's preview picture.
+	maxIncoming = 64 << 10
 )
 
 type wsConn struct {

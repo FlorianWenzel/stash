@@ -90,6 +90,16 @@ Server to camera: `{"type":"capture","id":"c7f3a1"}`. The camera takes a photo
 and sends it with `POST /api/captures/c7f3a1/photo?key=...`, body the JPEG.
 If no photo arrives within 15 seconds the capture fails with `no photo`.
 
+## What the camera sees, on the knob
+
+A camera may send a small JPEG as a binary message on its WebSocket, about
+once a second (the phone page sends the middle square, 140 pixels a side).
+The server passes it on to knobs that connected with `&preview=1`, as plain
+pixels: seven binary messages, each the byte 1, the first row, the number of
+rows (20), then the rows, 140 pixels each, two bytes a pixel (RGB565, high
+byte first). Pictures closer together than 0.4 seconds are dropped, and a
+knob that is behind misses a picture rather than getting half of one.
+
 ## For people and agents (bearer token)
 
 | | |

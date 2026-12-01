@@ -41,6 +41,9 @@ pub enum Shape {
     },
     /// A filled circle; centre and radius in sixteenths of a pixel.
     Disc { x: i32, y: i32, r: i32, color: Rgb },
+    /// The camera's picture, shown as a disc: `side` pixels a side, each
+    /// drawn `scale` times as large, centred on the screen.
+    Picture { radius: i32, side: i32, scale: i32 },
     /// A grid of black squares on a white field (a QR code).
     Squares { x: i32, y: i32, side: i32, scale: i32, dark: Vec<bool> },
 }
@@ -121,9 +124,15 @@ impl Scene {
         });
     }
 
+    /// The camera's picture as a disc in the middle of the screen.
+    pub fn picture(&mut self, radius: i32, side: i32, scale: i32) {
+        self.shapes.push(Shape::Picture { radius, side, scale });
+    }
+
     /// Draws rows `y0 .. y0 + rows` into `buf`: two bytes a pixel, RGB565,
-    /// high byte first.
-    pub fn render(&self, y0: usize, rows: usize, buf: &mut [u8]) {
+    /// high byte first. `picture` is the camera's picture in the same form,
+    /// for a `Picture` shape (empty if there is none).
+    pub fn render(&self, y0: usize, rows: usize, buf: &mut [u8], picture: &[u8]) {
         buf[..rows * W * 2].fill(0);
         for shape in &self.shapes {
             for row in 0..rows {
@@ -160,6 +169,26 @@ impl Scene {
                             if cover > 0 {
                                 blend(line, px as usize, *color, cover as u32);
                             }
+                        }
+                    }
+                    Shape::Picture { radius, side, scale } => {
+                        let dy = y - CENTRE;
+                        if dy.abs() >= *radius || picture.len() < (side * side * 2) as usize {
+                            continue;
+                        }
+                        let half = isqrt((radius * radius - dy * dy) as u32) as i32;
+                        let corner = CENTRE - side * scale / 2;
+                        let sy = (y - corner) / scale;
+                        if !(0..*side).contains(&sy) {
+                            continue;
+                        }
+                        let from = (CENTRE - half).max(corner).max(0);
+                        let to = (CENTRE + half).min(corner + side * scale - 1).min(W as i32 - 1);
+                        let source = &picture[(sy * side * 2) as usize..][..(*side * 2) as usize];
+                        for px in from..=to {
+                            let sx = ((px - corner) / scale) as usize;
+                            line[px as usize * 2] = source[sx * 2];
+                            line[px as usize * 2 + 1] = source[sx * 2 + 1];
                         }
                     }
                     Shape::Squares { x, y: top, side, scale, dark } => {
@@ -309,7 +338,7 @@ mod tests {
         let mut scene = Scene::new();
         scene.ring(100.0, 110.0, (255, 255, 255));
         let mut buf = alloc::vec![0u8; W * 2];
-        scene.render(180, 1, &mut buf);
+        scene.render(180, 1, &mut buf, &[]);
         let lit = |x: usize| buf[x * 2] != 0;
         assert!(lit(180 - 105) && lit(180 + 105));
         assert!(!lit(180) && !lit(180 - 120) && !lit(180 + 90));
@@ -320,9 +349,9 @@ mod tests {
         let mut scene = Scene::new();
         scene.arc(100.0, 110.0, 0.0, 0.1, (255, 255, 255));
         let mut buf = alloc::vec![0u8; W * 2];
-        scene.render(180 - 105, 1, &mut buf);
+        scene.render(180 - 105, 1, &mut buf, &[]);
         assert!(buf[180 * 2] != 0);
-        scene.render(180 + 105, 1, &mut buf);
+        scene.render(180 + 105, 1, &mut buf, &[]);
         assert!(buf[180 * 2] == 0);
     }
 }

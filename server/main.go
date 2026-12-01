@@ -543,6 +543,9 @@ func (s *server) device(w http.ResponseWriter, r *http.Request, camera bool) {
 		c = s.hub.AddCamera(conn)
 	} else {
 		c = s.hub.AddKnob(conn)
+		if r.URL.Query().Get("preview") == "1" {
+			s.hub.WantsPreview(c)
+		}
 	}
 	defer s.hub.Remove(c)
 	s.logf("a %s connected", kind)
@@ -553,6 +556,10 @@ func (s *server) device(w http.ResponseWriter, r *http.Request, camera bool) {
 		op, payload, err := conn.Read(devicePatience)
 		if err != nil {
 			return
+		}
+		if op == opBinary && camera {
+			s.hub.Preview(payload)
+			continue
 		}
 		if op != opText {
 			continue

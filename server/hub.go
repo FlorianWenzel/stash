@@ -66,6 +66,8 @@ type client struct {
 	conn   *wsConn
 	out    chan []byte
 	camera bool
+	// A knob that wants to be shown what the camera sees.
+	preview bool
 }
 
 // send queues a message. A device that has fallen this far behind is cut
@@ -92,7 +94,13 @@ func (c *client) write(pingEvery time.Duration) {
 				return
 			}
 			if !broken {
-				err = c.conn.Write(opText, message)
+				// Everything said in words is JSON; the pieces of a
+				// preview picture start with a byte that JSON never does.
+				op := byte(opText)
+				if len(message) > 0 && message[0] != '{' {
+					op = opBinary
+				}
+				err = c.conn.Write(op, message)
 			}
 		case <-ticker.C:
 			if !broken {
@@ -147,6 +155,9 @@ type Hub struct {
 	// boxesMu puts the lists of boxes sent to knobs in the order in which
 	// they were read from the store. Taken before mu, never after.
 	boxesMu sync.Mutex
+
+	// When a preview picture was last passed on (under mu).
+	lastPreview time.Time
 
 	mu       sync.Mutex
 	knobs    map[*client]struct{}

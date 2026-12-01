@@ -13,7 +13,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, Either3, select, select3};
@@ -78,6 +78,27 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(70);
 
 /// The longest message the server may send: the list of all boxes.
 const MAX_MESSAGE: usize = 12_000;
+
+/// What the camera sees, as the server sends it about once a second for the
+/// knob's display: `PREVIEW_SIDE` pixels a side, two bytes a pixel.
+pub const PREVIEW_SIDE: usize = 140;
+pub static PREVIEW: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, [u8; PREVIEW_SIDE * PREVIEW_SIDE * 2]> =
+    embassy_sync::mutex::Mutex::new([0; PREVIEW_SIDE * PREVIEW_SIDE * 2]);
+static PREVIEWS: AtomicU32 = AtomicU32::new(0);
+static PREVIEW_AT_MS: AtomicU32 = AtomicU32::new(0);
+
+/// How many whole pictures have arrived; goes up by one with each.
+pub fn previews() -> u32 {
+    PREVIEWS.load(Ordering::Relaxed)
+}
+
+/// How long ago the last whole picture arrived, in milliseconds.
+pub fn preview_age_ms() -> u32 {
+    if previews() == 0 {
+        return u32::MAX;
+    }
+    (Instant::now().as_millis() as u32).wrapping_sub(PREVIEW_AT_MS.load(Ordering::Relaxed))
+}
 
 /// What the server said, already understood.
 pub static FROM_SERVER: Channel<CriticalSectionRawMutex, Incoming, 4> = Channel::new();
@@ -624,7 +645,8 @@ async fn talk_to_server<S: Read + Write>(stream: &mut S, host: &str) -> Result<(
     let rng = Rng::new();
     let mut nonce = [0u8; 16];
     rng.read(&mut nonce);
-    let path = format!("/device?key={}", DEVICE_KEY.trim());
+    // "preview": this knob shows what the camera sees.
+    let path = format!("/device?key={}&preview=1", DEVICE_KEY.trim());
     let opening = ws::opening_request(host, &path, nonce);
     stream
         .write_all(opening.as_bytes())
@@ -680,7 +702,22 @@ async fn talk_to_server<S: Read + Write>(stream: &mut S, host: &str) -> Result<(
                     send(stream, &rng, ws::Kind::Pong, &echo[..len]).await?;
                 }
                 ws::Kind::Close => return Err("the server closed the connection"),
-                ws::Kind::Binary | ws::Kind::Pong | ws::Kind::Other => {}
+                // A piece of the camera's picture: the byte 1, the first
+                // row, the number of rows, then those rows.
+                ws::Kind::Binary => {
+                    if let [1, first, rows, pixels @ ..] = payload {
+                        let (first, rows) = (*first as usize, *rows as usize);
+                        let row = PREVIEW_SIDE * 2;
+                        if first + rows <= PREVIEW_SIDE && pixels.len() == rows * row {
+                            PREVIEW.lock().await[first * row..(first + rows) * row].copy_from_slice(pixels);
+                            if first + rows == PREVIEW_SIDE {
+                                PREVIEW_AT_MS.store(Instant::now().as_millis() as u32, Ordering::Relaxed);
+                                PREVIEWS.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                ws::Kind::Pong | ws::Kind::Other => {}
             }
             received.copy_within(frame.len..have, 0);
             have -= frame.len;
