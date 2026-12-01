@@ -66,7 +66,7 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// Longest message the knob sends: a piece of sound.
-pub const MAX_SEND: usize = 1024;
+pub const MAX_SEND: usize = 4096;
 
 /// Packs a message from the knob into `out` and returns the frame's length.
 /// Messages from a client must be scrambled with a random `mask`.

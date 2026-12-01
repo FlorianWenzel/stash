@@ -56,7 +56,7 @@ const LISTEN_AFTER: Duration = Duration::from_millis(350);
 /// A question is cut off after this long.
 const LISTEN_LIMIT: Duration = Duration::from_secs(9);
 /// Sound goes to the server in pieces of this many bytes.
-const SOUND_PIECE: usize = 1000;
+const SOUND_PIECE: usize = 3200;
 /// Holding a finger down this long starts the "throw away" ring...
 const HOLD_STARTS: Duration = Duration::from_millis(250);
 /// ...and this long throws the item away.
@@ -189,34 +189,67 @@ fn knob_settle() {
     });
 }
 
-type Mic = esp_hal::i2s::master::I2sRxDmaTransfer<'static, esp_hal::Blocking, esp_hal::dma::DmaRxStreamBuf>;
+type MicLine = esp_hal::i2s::master::I2sRx<'static, esp_hal::Blocking>;
+type MicBuffer = esp_hal::dma::DmaRxStreamBuf;
+type MicRunning = esp_hal::i2s::master::I2sRxDmaTransfer<'static, esp_hal::Blocking, MicBuffer>;
 
-/// Starts the microphone: 16 000 samples a second of 16 bits, which the chip
-/// makes of the microphone's bit stream by itself. Both of the two channels
-/// carry the same sound. (A function of its own: built into `main`, the
-/// compiler trips over it.)
+/// The microphone. It runs only while a question is asked: left running, it
+/// stops by itself the first time nobody empties its buffer for a quarter
+/// of a second, and stays stopped.
+enum Mic {
+    Missing,
+    Resting(MicLine, MicBuffer),
+    Running(MicRunning),
+}
+
+/// Sets the microphone up: 16 000 samples a second of 16 bits, which the
+/// chip makes of the microphone's bit stream by itself. Both of the two
+/// channels carry the same sound. (These are functions of their own: built
+/// into `main`, the compiler trips over them.)
 #[inline(never)]
-fn mic_start(
+fn mic_setup(
     i2s: esp_hal::peripherals::I2S0<'static>,
     dma: esp_hal::peripherals::DMA_CH1<'static>,
     clock: esp_hal::peripherals::GPIO45<'static>,
     data: esp_hal::peripherals::GPIO46<'static>,
-) -> Option<Mic> {
+) -> Mic {
     let config = PdmConfig::rx_only(PdmRxConfig::new_pcm_default(Rate::from_hz(16_000), PdmSlotMode::Stereo));
-    let i2s = match I2s::new_pdm(i2s, dma, config) {
-        Ok(i2s) => i2s,
+    match I2s::new_pdm(i2s, dma, config) {
+        Ok(i2s) => Mic::Resting(
+            i2s.i2s_rx.with_clk(clock).with_din(data).build(),
+            dma_rx_stream_buffer!(4 * 4092, 1024),
+        ),
         Err(error) => {
             log::warn!("the microphone could not be set up: {error:?}");
-            return None;
+            Mic::Missing
         }
-    };
-    let receiver = i2s.i2s_rx.with_clk(clock).with_din(data).build();
-    match receiver.read(dma_rx_stream_buffer!(4 * 4092, 1024)) {
-        Ok(running) => Some(running),
-        Err((error, _, _)) => {
-            log::warn!("the microphone did not start: {error:?}");
-            None
+    }
+}
+
+/// Starts listening.
+#[inline(never)]
+fn mic_start(mic: Mic) -> Mic {
+    match mic {
+        Mic::Resting(line, buffer) => match line.read(buffer) {
+            Ok(running) => Mic::Running(running),
+            Err((error, line, buffer)) => {
+                log::warn!("the microphone did not start: {error:?}");
+                Mic::Resting(line, buffer)
+            }
+        },
+        other => other,
+    }
+}
+
+/// Stops listening.
+#[inline(never)]
+fn mic_stop(mic: Mic) -> Mic {
+    match mic {
+        Mic::Running(running) => {
+            let (line, buffer) = running.stop();
+            Mic::Resting(line, buffer)
         }
+        other => other,
     }
 }
 
@@ -263,8 +296,9 @@ async fn main(spawner: Spawner) -> ! {
     let mut hands = Hands::new(i2c);
 
     // Microphone, for questions asked by voice
-    let mut mic = mic_start(p.I2S0, p.DMA_CH1, p.GPIO45, p.GPIO46);
+    let mut mic = mic_setup(p.I2S0, p.DMA_CH1, p.GPIO45, p.GPIO46);
     let mut sound: Vec<u8> = Vec::new();
+    let mut sound_sent = 0usize;
 
     // The knob: see `on_knob` below.
     let pull_up = InputConfig::default().with_pull(Pull::Up);
@@ -342,31 +376,31 @@ async fn main(spawner: Spawner) -> ! {
         }
         let held = pressed.map_or(Duration::from_ticks(0), |since| now - since);
 
-        // The microphone never stops; what it hears is thrown away unless a
-        // question is being asked, and then sent on, one channel of the two.
-        if let Some(mic) = mic.as_mut() {
-            let listening = matches!(mode, Mode::Listening { .. });
+        // What the microphone hears while a question is asked goes to the
+        // server, one channel of the two.
+        if let Mic::Running(running) = &mut mic {
             let mut heard = [0u8; 2048];
             loop {
-                let ready = mic.available_bytes().min(heard.len()) & !3;
+                let ready = running.available_bytes().min(heard.len()) & !3;
                 if ready == 0 {
                     break;
                 }
-                let got = mic.pop(&mut heard[..ready]);
+                let got = running.pop(&mut heard[..ready]);
                 if got == 0 {
                     break;
                 }
-                if listening {
-                    for both in heard[..got & !3].chunks_exact(4) {
-                        sound.extend_from_slice(&both[..2]);
-                    }
-                    while sound.len() >= SOUND_PIECE {
-                        let rest = sound.split_off(SOUND_PIECE);
-                        net::sound(core::mem::replace(&mut sound, rest));
-                    }
+                for both in heard[..got & !3].chunks_exact(4) {
+                    sound.extend_from_slice(&both[..2]);
+                }
+                while sound.len() >= SOUND_PIECE {
+                    let rest = sound.split_off(SOUND_PIECE);
+                    net::sound(core::mem::replace(&mut sound, rest));
+                    sound_sent += SOUND_PIECE;
                 }
             }
         }
+
+        net::say_waiting();
 
         // The server
         while let Ok(message) = net::FROM_SERVER.try_receive() {
@@ -428,6 +462,7 @@ async fn main(spawner: Spawner) -> ! {
                     _ => {}
                 },
                 Incoming::Found { heard, items, error } => {
+                    info!("answer: heard {heard:?}, {} items, error {error:?}", items.len());
                     if matches!(mode, Mode::Searching { .. } | Mode::Listening { .. }) {
                         if !items.is_empty() {
                             hands.feel(Feel::Click);
@@ -465,8 +500,10 @@ async fn main(spawner: Spawner) -> ! {
                         dirty = true;
                     }
                 }
-                if held >= LISTEN_AFTER && online && mic.is_some() {
+                if held >= LISTEN_AFTER && online && !matches!(mic, Mic::Missing) {
                     net::say(proto::listen());
+                    sound_sent = 0;
+                    mic = mic_start(core::mem::replace(&mut mic, Mic::Missing));
                     sound.clear();
                     hands.feel(Feel::Click);
                     next = Some(Mode::Listening { since: now });
@@ -511,6 +548,8 @@ async fn main(spawner: Spawner) -> ! {
                         net::sound(core::mem::take(&mut sound));
                     }
                     net::say(proto::search());
+                    mic = mic_stop(core::mem::replace(&mut mic, Mic::Missing));
+                    info!("question of {} ms, {} bytes of sound", (now - *since).as_millis(), sound_sent + sound.len());
                     pressed = None;
                     next = Some(Mode::Searching { since: now });
                 }

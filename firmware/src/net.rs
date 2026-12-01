@@ -92,14 +92,42 @@ pub enum Out {
     Sound(Vec<u8>),
 }
 
-/// Says something to the server; lost if the server is not there.
+/// Lines that found the queue full. They go in as soon as there is room,
+/// in order: a line must not be lost for sound that is still waiting.
+static LINES_WAITING: Mutex<CriticalSectionRawMutex, RefCell<Vec<String>>> = Mutex::new(RefCell::new(Vec::new()));
+
+/// Says something to the server. Lost only if the server is not there.
 pub fn say(line: String) {
-    let _ = TO_SERVER.try_send(Out::Line(line));
+    let waiting = LINES_WAITING.lock(|lines| !lines.borrow().is_empty());
+    if waiting {
+        LINES_WAITING.lock(|lines| lines.borrow_mut().push(line));
+    } else if let Err(embassy_sync::channel::TrySendError::Full(Out::Line(line))) = TO_SERVER.try_send(Out::Line(line)) {
+        LINES_WAITING.lock(|lines| lines.borrow_mut().push(line));
+    }
 }
 
-/// Sends a piece of sound; dropped if earlier pieces are still waiting.
+/// Puts lines that had to wait into the queue. To be called often.
+pub fn say_waiting() {
+    loop {
+        let Some(line) = LINES_WAITING.lock(|lines| {
+            let mut lines = lines.borrow_mut();
+            if lines.is_empty() { None } else { Some(lines.remove(0)) }
+        }) else {
+            return;
+        };
+        if let Err(embassy_sync::channel::TrySendError::Full(Out::Line(line))) = TO_SERVER.try_send(Out::Line(line)) {
+            LINES_WAITING.lock(|lines| lines.borrow_mut().insert(0, line));
+            return;
+        }
+    }
+}
+
+/// Sends a piece of sound; dropped if earlier pieces are still waiting, or
+/// a line is (the sound would overtake it).
 pub fn sound(samples: Vec<u8>) {
-    let _ = TO_SERVER.try_send(Out::Sound(samples));
+    if LINES_WAITING.lock(|lines| lines.borrow().is_empty()) {
+        let _ = TO_SERVER.try_send(Out::Sound(samples));
+    }
 }
 
 static SETUP_MODE: AtomicBool = AtomicBool::new(false);
@@ -573,10 +601,12 @@ impl rand_core::CryptoRng for RadioRng {}
 /// a network.
 #[embassy_executor::task]
 async fn server_task(stack: Stack<'static>) {
-    let (mut rx, mut tx) = ([0u8; 4096], [0u8; 2048]);
+    // Room to send a whole piece of sound at once: every send waits for the
+    // server's nod, so many small ones are slower than speech comes in.
+    let (mut rx, mut tx) = ([0u8; 4096], [0u8; 8192]);
     // Room for the largest encrypted piece the server may send.
     let mut sealed_in = [0u8; 16640];
-    let mut sealed_out = [0u8; 4096];
+    let mut sealed_out = [0u8; 8192];
     loop {
         stack.wait_config_up().await;
         let ended = server_session(stack, &mut rx, &mut tx, &mut sealed_in, &mut sealed_out).await;
@@ -673,6 +703,7 @@ async fn talk_to_server<S: Read + Write>(stream: &mut S, host: &str) -> Result<(
     info!("connected to the server");
     // Nothing said before this connection is worth sending now.
     while TO_SERVER.try_receive().is_ok() {}
+    LINES_WAITING.lock(|lines| lines.borrow_mut().clear());
 
     let mut last_heard = Instant::now();
     let mut next_heartbeat = Instant::now() + HEARTBEAT;
