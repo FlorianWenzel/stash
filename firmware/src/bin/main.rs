@@ -17,14 +17,16 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
+use critical_section::Mutex;
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
-use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
+use esp_hal::gpio::{Event, Input, InputConfig, Io, Level, Output, OutputConfig, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
-use esp_hal::pcnt::{Pcnt, channel};
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::time::Rate;
@@ -103,6 +105,81 @@ fn hotspot_code() -> (i32, Vec<bool>) {
     }
 }
 
+/// Steps of the knob since power-up: up for one way, down for the other.
+static KNOB_STEPS: AtomicI32 = AtomicI32::new(0);
+/// The knob's two lines, for the interrupt handler.
+static KNOB_LINES: Mutex<RefCell<Option<[Input<'static>; 2]>>> = Mutex::new(RefCell::new(None));
+/// For each line: when it went low (microseconds), and whether that is a
+/// step still to be made up our minds about, or one already counted.
+static KNOB_FELL: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static KNOB_STATE: [AtomicU32; 2] = [AtomicU32::new(IDLE), AtomicU32::new(IDLE)];
+const IDLE: u32 = 0;
+const LOW: u32 = 1;
+const COUNTED: u32 = 2;
+/// A line has to stay low this long to be a step.
+const KNOB_HOLD_US: u32 = 2000;
+
+fn micros() -> u32 {
+    esp_hal::time::Instant::now().duration_since_epoch().as_micros() as u32
+}
+
+/// The knob is not the usual kind of encoder. Each step one way pulls one
+/// line low for 10 to 200 milliseconds, each step the other way the other
+/// line. Two things get in the way: the contacts bounce for a millisecond or
+/// two, and when one line is let go the other shows a burst of spikes a few
+/// microseconds long. So a step is a line that stays low for two
+/// milliseconds; anything shorter is forgotten.
+///
+/// This runs on every change of either line. A step is counted here when
+/// the line comes up again after long enough, or sooner by `knob_settle`,
+/// whichever sees it first.
+#[esp_hal::handler]
+fn on_knob() {
+    let now = micros();
+    critical_section::with(|cs| {
+        let mut lines = KNOB_LINES.borrow_ref_mut(cs);
+        let Some(lines) = lines.as_mut() else { return };
+        for (i, line) in lines.iter_mut().enumerate() {
+            if !line.is_interrupt_set() {
+                continue;
+            }
+            line.clear_interrupt();
+            let state = KNOB_STATE[i].load(Ordering::Relaxed);
+            if line.is_low() {
+                if state == IDLE {
+                    KNOB_FELL[i].store(now, Ordering::Relaxed);
+                    KNOB_STATE[i].store(LOW, Ordering::Relaxed);
+                }
+            } else {
+                if state == LOW && now.wrapping_sub(KNOB_FELL[i].load(Ordering::Relaxed)) >= KNOB_HOLD_US {
+                    KNOB_STEPS.fetch_add(if i == 0 { 1 } else { -1 }, Ordering::Relaxed);
+                }
+                KNOB_STATE[i].store(IDLE, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// Counts a step whose line has now been low for long enough, without
+/// waiting for it to come up again. Called often from the main loop, so that
+/// the number follows the hand.
+fn knob_settle() {
+    let now = micros();
+    critical_section::with(|cs| {
+        let lines = KNOB_LINES.borrow_ref(cs);
+        let Some(lines) = lines.as_ref() else { return };
+        for (i, line) in lines.iter().enumerate() {
+            if KNOB_STATE[i].load(Ordering::Relaxed) == LOW
+                && line.is_low()
+                && now.wrapping_sub(KNOB_FELL[i].load(Ordering::Relaxed)) >= KNOB_HOLD_US
+            {
+                KNOB_STEPS.fetch_add(if i == 0 { 1 } else { -1 }, Ordering::Relaxed);
+                KNOB_STATE[i].store(COUNTED, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
@@ -145,25 +222,17 @@ async fn main(spawner: Spawner) -> ! {
         .with_scl(p.GPIO12);
     let mut hands = Hands::new(i2c);
 
-    // The knob is not the usual kind of encoder: each step one way is a low
-    // pulse on one line, each step the other way a low pulse on the other.
-    // A pulse counter counts the one up and the other down.
+    // The knob: see `on_knob` below.
     let pull_up = InputConfig::default().with_pull(Pull::Up);
-    let line_a = Input::new(p.GPIO8, pull_up);
-    let line_b = Input::new(p.GPIO7, pull_up);
-    let pcnt = Pcnt::new(p.PCNT);
-    let steps = pcnt.unit0;
-    let _ = steps.set_low_limit(Some(-30000));
-    let _ = steps.set_high_limit(Some(30000));
-    let _ = steps.set_filter(Some(1023));
-    steps.channel0.set_edge_signal(line_a.peripheral_input());
-    steps.channel0.set_ctrl_mode(channel::CtrlMode::Keep, channel::CtrlMode::Keep);
-    steps.channel0.set_input_mode(channel::EdgeMode::Increment, channel::EdgeMode::Hold);
-    steps.channel1.set_edge_signal(line_b.peripheral_input());
-    steps.channel1.set_ctrl_mode(channel::CtrlMode::Keep, channel::CtrlMode::Keep);
-    steps.channel1.set_input_mode(channel::EdgeMode::Decrement, channel::EdgeMode::Hold);
-    steps.clear();
-    steps.resume();
+    let mut line_a = Input::new(p.GPIO8, pull_up);
+    let mut line_b = Input::new(p.GPIO7, pull_up);
+    let mut io = Io::new(p.IO_MUX);
+    io.set_interrupt_handler(on_knob);
+    line_a.listen(Event::AnyEdge);
+    line_b.listen(Event::AnyEdge);
+    critical_section::with(|cs| {
+        KNOB_LINES.borrow_ref_mut(cs).replace([line_a, line_b]);
+    });
 
     // Wi-Fi, the setup hotspot and the connection to the server run
     // alongside the loop below.
@@ -186,7 +255,7 @@ async fn main(spawner: Spawner) -> ! {
 
     let mut mode = Mode::Select;
     let mut was_online = false;
-    let mut last_steps = steps.value();
+    let mut last_steps = KNOB_STEPS.load(Ordering::Relaxed);
     let mut pressed: Option<Instant> = None;
     let mut dirty = true;
     let mut turned_at = Instant::now();
@@ -208,12 +277,10 @@ async fn main(spawner: Spawner) -> ! {
         }
 
         // The knob
-        let count = steps.value();
-        let mut turned = count.wrapping_sub(last_steps) as i32 * KNOB_DIRECTION;
+        knob_settle();
+        let count = KNOB_STEPS.load(Ordering::Relaxed);
+        let turned = count.wrapping_sub(last_steps) * KNOB_DIRECTION;
         last_steps = count;
-        if turned.abs() > 1000 {
-            turned = 0; // the counter started again at its limit
-        }
 
         // The glass: a tap is a short touch, noticed when the finger lifts
         let touching = hands.touched();
@@ -415,6 +482,7 @@ async fn main(spawner: Spawner) -> ! {
             for i in 0..H / STRIP_ROWS {
                 scene.render(i * STRIP_ROWS, STRIP_ROWS, &mut strip, &picture[..]);
                 lcd.pixels(i == 0, &strip);
+                knob_settle();
                 // let the Wi-Fi have a turn between strips
                 embassy_futures::yield_now().await;
             }
