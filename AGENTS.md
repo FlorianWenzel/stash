@@ -13,10 +13,11 @@ This file is for whoever changes it next, person or coding agent.
 |---|---|
 | `server/` | Go: items and boxes in Postgres, the connections of knob and camera, recognition, search, the MCP endpoint, the web pages |
 | `firmware/` | Rust without an operating system, for the knob (Waveshare ESP32-S3-Knob-Touch-LCD-1.8) |
+| `camera/` | Arduino (C++) for the camera, a Seeed XIAO ESP32S3 Sense: joins the Wi-Fi in `secrets.h`, takes a photo when told and uploads it |
 | `deploy/` | Example Kubernetes manifests |
 
-The camera (a XIAO ESP32S3 Sense) has no firmware here yet. Until it does, a
-phone on the page `/cam` is the camera; it speaks the same protocol.
+A phone on the page `/cam` can stand in for the camera; it speaks the same
+protocol.
 
 ## Who talks to whom
 
